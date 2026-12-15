@@ -1,0 +1,52 @@
+{
+  "$comment": "result.json 的默认 artifact 契约（case.json 的 output_contract 优先）。字段与枚举以案例契约为准。",
+  "required": [
+    "case_id",
+    "status",
+    "editable_source",
+    "export_artifact",
+    "content_map",
+    "compliance_checks",
+    "exceptions"
+  ],
+  "status_enum": ["ok", "partial", "unable", "input_error"],
+  "properties": {
+    "case_id": { "type": "string", "description": "逐字复制案例 id，绝不自行编号" },
+    "status": { "type": "string", "enum": ["ok", "partial", "unable", "input_error"] },
+    "editable_source": {
+      "type": "object",
+      "description": "可编辑源文件（.pptx/.svg/.docx）路径与说明",
+      "properties": { "path": { "type": "string" }, "format": { "type": "string" }, "notes": { "type": "string" } }
+    },
+    "export_artifact": {
+      "type": "object",
+      "description": "导出件（PNG/PDF）路径、尺寸、dpi、渲染引擎",
+      "properties": { "path": { "type": "string" }, "size": { "type": "string" }, "dpi": { "type": "integer" }, "engine": { "type": "string" } }
+    },
+    "content_map": {
+      "type": "array",
+      "description": "每页关键元素 → 论文定位符",
+      "items": {
+        "type": "object",
+        "properties": {
+          "slide": { "type": "string" },
+          "claim": { "type": "string" },
+          "locator": { "type": "string", "description": "p<页>b<块> / Fig.X / Table.Y / 章节" },
+          "quote": { "type": "string" }
+        }
+      }
+    },
+    "compliance_checks": {
+      "type": "array",
+      "description": "每条规则的实测值与判定（写数字，不写‘符合要求’）",
+      "items": {
+        "type": "object",
+        "properties": { "check": { "type": "string" }, "value": {}, "pass": { "type": "boolean" } }
+      }
+    },
+    "exceptions": { "type": "array", "description": "做不到/材料缺失/渲染失败，逐条" },
+    "uncertainties": { "type": "array", "description": "无法确认/冲突处及两处原文" },
+    "change_log": { "type": "array", "description": "增量修改记录" },
+    "limitations": { "type": "array" }
+  }
+}
