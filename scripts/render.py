@@ -1,149 +1,295 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
-"""渲染预览：office→PDF→PNG，或从 deck.json 直接出 SVG 兜底。
+"""渲染与核验：PPTX→PDF→逐页 PNG；无 Office 时生成明确标注的诊断预览。
 
 用法:
   render.py office <pptx> -o outdir [--png] [--pdf] [--dpi 150]
   render.py preview <deck.json> -o outdir [--png] [--dpi 150]
+
+office 只接受本次转换产生的 PDF，不挑选目录中的旧文件；页数不一致即失败。
+preview 是 deck spec 的诊断渲染，不证明 PPTX 的 Office 版面已验收。
 """
 import argparse
+import glob
+import hashlib
 import json
 import os
+import re
 import shutil
 import subprocess
 import sys
-from xml.sax.saxutils import escape
+import tempfile
+import zipfile
+from pathlib import Path
+
+
+def _run(args, timeout=300):
+    return subprocess.run(args, capture_output=True, text=True, encoding="utf-8",
+                          errors="replace", timeout=timeout)
 
 
 def _which(cmd):
     return shutil.which(cmd)
 
 
+def _sha256(path):
+    h = hashlib.sha256()
+    with open(path, "rb") as f:
+        for chunk in iter(lambda: f.read(1024 * 1024), b""):
+            h.update(chunk)
+    return h.hexdigest()
+
+
+def _pptx_pages(path):
+    with zipfile.ZipFile(path) as z:
+        return len([n for n in z.namelist()
+                    if re.fullmatch(r"ppt/slides/slide\d+\.xml", n)])
+
+
+def _pdf_pages(path):
+    if _which("pdfinfo"):
+        r = _run(["pdfinfo", path], timeout=60)
+        m = re.search(r"^Pages:\s+(\d+)", r.stdout, re.M)
+        if r.returncode == 0 and m:
+            return int(m.group(1))
+    try:
+        from pypdf import PdfReader
+        return len(PdfReader(path).pages)
+    except Exception:  # noqa: BLE001
+        pass
+    try:
+        import fitz
+        with fitz.open(path) as doc:
+            return len(doc)
+    except Exception:  # noqa: BLE001
+        return None
+
+
+def _version(args):
+    try:
+        r = _run(args, timeout=30)
+        return (r.stdout or r.stderr).strip().splitlines()[0][:300]
+    except Exception:  # noqa: BLE001
+        return None
+
+
+def _fonts(pdf):
+    if not _which("pdffonts"):
+        return []
+    try:
+        r = _run(["pdffonts", pdf], timeout=60)
+        return [line.split()[0] for line in r.stdout.splitlines()[2:] if line.split()]
+    except Exception:  # noqa: BLE001
+        return []
+
+
 def office(pptx, outdir, want_png=True, want_pdf=True, dpi=150):
     os.makedirs(outdir, exist_ok=True)
-    report = {"engine": None, "files": [], "problems": []}
+    pptx = os.path.abspath(pptx)
+    outdir = os.path.abspath(outdir)
+    base = os.path.splitext(os.path.basename(pptx))[0]
+    report = {"engine": "soffice", "office_verified": False, "files": [],
+              "problems": [], "warnings": [], "input": pptx}
+    if not os.path.isfile(pptx):
+        report["problems"].append("PPTX 不存在: %s" % pptx)
+        return report
+    report["input_sha256"] = _sha256(pptx)
+    try:
+        report["pptx_pages"] = _pptx_pages(pptx)
+    except Exception as e:  # noqa: BLE001
+        report["problems"].append("PPTX 无法读取: %s" % e)
+        return report
     soffice = _which("soffice") or _which("libreoffice")
     if not soffice:
-        report["problems"].append("no soffice/libreoffice")
+        report["problems"].append("no soffice/libreoffice；未进行 Office 渲染")
         return report
-    try:
-        r = subprocess.run([soffice, "--headless", "--convert-to", "pdf",
-                            "--outdir", outdir, pptx],
-                           capture_output=True, text=True, encoding="utf-8",
-                           errors="replace", timeout=300)
-    except Exception as e:  # noqa: BLE001
-        report["problems"].append("soffice 失败: %s" % e)
-        return report
-    base = os.path.splitext(os.path.basename(pptx))[0]
-    pdf = os.path.join(outdir, base + ".pdf")
-    if not os.path.isfile(pdf):
-        # LibreOffice 可能输出到别处，找一下
-        cand = [f for f in os.listdir(outdir) if f.lower().endswith(".pdf")]
-        pdf = os.path.join(outdir, cand[0]) if cand else None
-        if not pdf:
-            report["problems"].append("soffice 未产出 pdf: %s" % (r.stdout + r.stderr)[:300])
+    report["soffice_version"] = _version([soffice, "--version"])
+
+    with tempfile.TemporaryDirectory(prefix=".render-", dir=outdir) as tmp:
+        profile = Path(tmp) / "profile"
+        cmd = [soffice, "--headless", "-env:UserInstallation=" + profile.as_uri(),
+               "--convert-to", "pdf", "--outdir", tmp, pptx]
+        report["command"] = cmd
+        try:
+            r = _run(cmd, timeout=300)
+        except Exception as e:  # noqa: BLE001
+            report["problems"].append("soffice 调用失败: %s" % e)
             return report
-    report["engine"] = "soffice"
-    if want_pdf:
-        report["files"].append(pdf)
-    if want_png:
-        pngs = _pdf_to_png(pdf, outdir, dpi)
-        report["files"].extend(pngs)
-        if not pngs:
-            report["problems"].append("pdftoppm/mutool 不可用，无法出 PNG")
+        report["soffice_returncode"] = r.returncode
+        if r.returncode != 0:
+            report["problems"].append("soffice 返回非零: %s" % (r.stderr or r.stdout)[:400])
+            return report
+        produced = os.path.join(tmp, base + ".pdf")
+        if not os.path.isfile(produced) or os.path.getsize(produced) == 0:
+            report["problems"].append("本次 soffice 未产出预期 PDF")
+            return report
+        pdf = os.path.join(outdir, base + ".pdf")
+        shutil.copyfile(produced, pdf)
+        report["pdf"] = pdf
+        report["pdf_sha256"] = _sha256(pdf)
+        report["pdf_pages"] = _pdf_pages(pdf)
+        report["fonts"] = _fonts(pdf)
+        if report["pdf_pages"] is None:
+            report["warnings"].append("无法读取 PDF 页数")
+        elif report["pdf_pages"] != report["pptx_pages"]:
+            report["problems"].append("PDF 页数 %s != PPTX 页数 %s" %
+                                      (report["pdf_pages"], report["pptx_pages"]))
+        if want_pdf:
+            report["files"].append(pdf)
+
+        if want_png:
+            pdftoppm = _which("pdftoppm")
+            mutool = _which("mutool")
+            png_tmp = os.path.join(tmp, "png")
+            os.makedirs(png_tmp, exist_ok=True)
+            prefix = os.path.join(png_tmp, "page")
+            if pdftoppm:
+                report["png_engine"] = "pdftoppm"
+                report["pdftoppm_version"] = _version([pdftoppm, "-v"])
+                r = _run([pdftoppm, "-r", str(dpi), "-png", pdf, prefix], timeout=300)
+            elif mutool:
+                report["png_engine"] = "mutool"
+                r = _run([mutool, "draw", "-r", str(dpi), "-o", prefix + "-%d.png", pdf], timeout=300)
+            else:
+                report["problems"].append("pdftoppm/mutool 不可用，无法生成逐页 PNG")
+                return report
+            if r.returncode != 0:
+                report["problems"].append("PDF→PNG 返回非零: %s" % (r.stderr or r.stdout)[:400])
+                return report
+            generated = sorted(glob.glob(os.path.join(png_tmp, "page*.png")))
+            if not generated or any(os.path.getsize(x) == 0 for x in generated):
+                report["problems"].append("未生成有效 PNG")
+                return report
+            report["png_pages"] = len(generated)
+            if len(generated) != report["pptx_pages"]:
+                report["problems"].append("PNG 页数 %d != PPTX 页数 %d" %
+                                          (len(generated), report["pptx_pages"]))
+            # 仅替换本渲染器同名前缀的旧输出，避免残页混入。
+            for old in glob.glob(os.path.join(outdir, base + "-page-*.png")):
+                if os.path.isfile(old):
+                    os.remove(old)
+            for i, src in enumerate(generated, 1):
+                dest = os.path.join(outdir, "%s-page-%02d.png" % (base, i))
+                shutil.copyfile(src, dest)
+                report["files"].append(dest)
+    report["dpi"] = dpi
+    report["office_verified"] = not report["problems"]
     return report
 
 
-def _pdf_to_png(pdf, outdir, dpi):
-    pngs = []
-    base = os.path.splitext(os.path.basename(pdf))[0]
-    if _which("pdftoppm"):
-        prefix = os.path.join(outdir, base)
-        subprocess.run(["pdftoppm", "-r", str(dpi), "-png", pdf, prefix],
-                       capture_output=True, text=True, encoding="utf-8",
-                       errors="replace", timeout=300)
-        pngs = [os.path.join(outdir, f) for f in os.listdir(outdir)
-                if f.startswith(base) and f.lower().endswith(".png")]
-    elif _which("mutool"):
-        subprocess.run(["mutool", "draw", "-r", str(dpi), "-o",
-                        os.path.join(outdir, base + "-%d.png"), pdf],
-                       capture_output=True, text=True, encoding="utf-8",
-                       errors="replace", timeout=300)
-        pngs = [os.path.join(outdir, f) for f in os.listdir(outdir)
-                if f.lower().endswith(".png")]
-    return sorted(pngs)
+def _wrap(text, width):
+    text = str(text or "")
+    lines, current, units = [], "", 0.0
+    for ch in text:
+        u = 1.0 if ord(ch) > 255 else 0.55
+        if ch == "\n" or units + u > width:
+            lines.append(current)
+            current, units = "", 0.0
+            if ch == "\n":
+                continue
+        current += ch
+        units += u
+    if current or not lines:
+        lines.append(current)
+    return lines
 
 
-def _svg_slide(i, slide, sw=1280, sh=720):
-    kind = slide.get("kind", "content")
-    title = slide.get("title", "")
-    bullets = slide.get("bullets", []) or []
-    if kind == "title":
-        items = ['<text x="%d" y="%d" text-anchor="middle" font-size="56" '
-                 'font-weight="bold" fill="#1F3864" font-family="Microsoft YaHei, sans-serif">%s</text>'
-                 % (sw // 2, sh // 2 - 40, escape(title))]
-        sub = slide.get("subtitle", "")
-        if sub:
-            items.append('<text x="%d" y="%d" text-anchor="middle" font-size="28" '
-                         'fill="#595959" font-family="Microsoft YaHei, sans-serif">%s</text>'
-                         % (sw // 2, sh // 2 + 30, escape(sub)))
-    else:
-        items = ['<text x="60" y="80" font-size="40" font-weight="bold" '
-                 'fill="#1F3864" font-family="Microsoft YaHei, sans-serif">%s</text>'
-                 % escape(title)]
-        y = 150
-        for b in bullets:
-            items.append('<text x="80" y="%d" font-size="26" fill="#222222" '
-                         'font-family="Microsoft YaHei, sans-serif">&#8226; %s</text>'
-                         % (y, escape(b)))
-            y += 44
-        img = slide.get("image")
-        if isinstance(img, dict) and img.get("path"):
-            items.append('<text x="80" y="%d" font-size="18" fill="#888888">[图: %s]</text>'
-                         % (y + 10, escape(os.path.basename(img["path"]))))
-    return ('<svg xmlns="http://www.w3.org/2000/svg" width="%d" height="%d" '
-            'viewBox="0 0 %d %d"><rect width="100%%" height="100%%" fill="#FFFFFF"/>'
-            '%s</svg>' % (sw, sh, sw, sh, "".join(items)))
+def _mpl_font():
+    from matplotlib import font_manager
+    installed = {f.name for f in font_manager.fontManager.ttflist}
+    for name in ("Noto Sans CJK SC", "Noto Sans SC", "Source Han Sans SC",
+                 "Microsoft YaHei", "SimHei", "WenQuanYi Micro Hei", "DejaVu Sans"):
+        if name in installed:
+            return name
+    return "DejaVu Sans"
 
 
 def preview(deck_path, outdir, want_png=True, dpi=150):
+    """生成 deck spec 的 PDF/PNG 诊断预览；不声称完成 Office 渲染验收。"""
     os.makedirs(outdir, exist_ok=True)
     with open(deck_path, "r", encoding="utf-8") as f:
         deck = json.load(f)
     slides = deck.get("slides", []) if isinstance(deck, dict) else deck
-    report = {"engine": "svg", "files": [], "problems": []}
-    for i, slide in enumerate(slides):
-        svg = _svg_slide(i, slide)
-        svg_path = os.path.join(outdir, "slide%02d.svg" % (i + 1))
-        with open(svg_path, "w", encoding="utf-8") as f:
-            f.write(svg)
-        report["files"].append(svg_path)
-    if want_png:
-        rsvg = _which("rsvg-convert") or _which("inkscape")
-        cairo = False
-        if rsvg:
-            for svg in report["files"]:
-                png = svg[:-4] + ".png"
-                subprocess.run([rsvg, "-w", "1280", "-h", "720", "-o", png, svg],
-                               capture_output=True, text=True, encoding="utf-8",
-                               errors="replace", timeout=120)
-                if os.path.isfile(png):
-                    report["files"].append(png)
-        else:
-            try:
-                import cairosvg  # noqa: F401
-                cairo = True
-            except Exception:  # noqa: BLE001
-                cairo = False
-            if cairo:
-                for svg in report["files"]:
-                    png = svg[:-4] + ".png"
-                    import cairosvg as cs
-                    cs.svg2png(url=svg, write_to=png, output_width=1280, output_height=720)
-                    report["files"].append(png)
-            else:
-                report["problems"].append("无 rsvg-convert/inkscape/cairosvg，仅产出 SVG 矢量预览")
+    report = {"engine": "matplotlib-spec-preview", "office_verified": False,
+              "preview_of": os.path.abspath(deck_path), "files": [], "problems": [], "warnings": []}
+    try:
+        import matplotlib
+        matplotlib.use("Agg")
+        import matplotlib.pyplot as plt
+        from matplotlib.backends.backend_pdf import PdfPages
+    except Exception as e:  # noqa: BLE001
+        report["problems"].append("matplotlib 不可用，无法生成 PDF/PNG 诊断预览: %s" % e)
+        return report
+    font = _mpl_font()
+    report["font"] = font
+    ratio = deck.get("meta", {}).get("ratio", "16:9") if isinstance(deck, dict) else "16:9"
+    figsize = (13.333, 7.5) if ratio == "16:9" else (10, 7.5)
+    pdf_path = os.path.join(outdir, "deck-spec-preview.pdf")
+    with PdfPages(pdf_path) as pdf:
+        for i, spec in enumerate(slides):
+            fig = plt.figure(figsize=figsize, facecolor="white")
+            ax = fig.add_axes([0, 0, 1, 1])
+            ax.set_xlim(0, 1)
+            ax.set_ylim(0, 1)
+            ax.axis("off")
+            kind = spec.get("kind", "content")
+            title_y = 0.60 if kind == "title" else 0.91
+            title_size = 30 if kind == "title" else 22
+            ax.text(0.5 if kind == "title" else 0.05, title_y,
+                    "\n".join(_wrap(spec.get("title", ""), 32 if kind == "title" else 46)),
+                    ha="center" if kind == "title" else "left", va="center",
+                    fontsize=title_size, fontweight="bold", color="#1F3864", fontfamily=font)
+            if spec.get("subtitle"):
+                ax.text(0.5, 0.49, spec["subtitle"], ha="center", fontsize=16,
+                        color="#595959", fontfamily=font)
+            bullets = spec.get("bullets", []) or []
+            images = ([spec["image"]] if isinstance(spec.get("image"), dict) else []) + list(spec.get("images", []) or [])
+            has_visual = bool(images or spec.get("table"))
+            text_width = 0.42 if has_visual and bullets else 0.88
+            y = 0.76
+            for bullet in bullets:
+                lines = _wrap(bullet, int(36 * text_width / 0.88))
+                ax.text(0.07, y, "• " + "\n  ".join(lines), va="top", fontsize=14,
+                        color="#222222", fontfamily=font)
+                y -= 0.10 * len(lines)
+            if has_visual:
+                x0, x1 = (0.52, 0.95) if bullets else (0.08, 0.92)
+                if images:
+                    path = images[0].get("path")
+                    try:
+                        img = plt.imread(path)
+                        iax = fig.add_axes([x0, 0.26, x1 - x0, 0.48])
+                        iax.imshow(img)
+                        iax.axis("off")
+                    except Exception as e:  # noqa: BLE001
+                        report["problems"].append("%s: 预览图片失败: %s" % (spec.get("id"), e))
+                if isinstance(spec.get("table"), dict):
+                    data = spec["table"]
+                    cell_text = [data.get("headers", [])] + list(data.get("rows", []))
+                    tax = fig.add_axes([x0, 0.27, x1 - x0, 0.45])
+                    tax.axis("off")
+                    tax.table(cellText=cell_text, loc="center", cellLoc="left")
+            source = spec.get("source") if isinstance(spec.get("source"), dict) else {}
+            if source.get("locator"):
+                ax.text(0.05, 0.05, "来源：%s" % source["locator"], fontsize=9,
+                        color="#595959", fontfamily=font)
+            ax.text(0.95, 0.02, "DIAGNOSTIC SPEC PREVIEW", ha="right", fontsize=7,
+                    color="#999999")
+            pdf.savefig(fig)
+            if want_png:
+                png = os.path.join(outdir, "slide%02d.png" % (i + 1))
+                fig.savefig(png, dpi=dpi)
+                report["files"].append(png)
+            plt.close(fig)
+    report["files"].insert(0, pdf_path)
+    report["pdf_pages"] = len(slides)
+    report["problems"].append("仅完成 deck spec 诊断渲染；PPTX 尚未通过 Office 导出验收")
     return report
+
+
+def _emit(report):
+    print(json.dumps(report, ensure_ascii=False, indent=2))
+    sys.exit(0 if not report["problems"] else 1)
 
 
 def main():
@@ -155,26 +301,16 @@ def main():
     o.add_argument("--png", action="store_true")
     o.add_argument("--pdf", action="store_true")
     o.add_argument("--dpi", type=int, default=150)
-    o.set_defaults(fn=do_office)
+    o.set_defaults(fn=lambda a: _emit(office(a.pptx, a.out, want_png=a.png or not a.pdf,
+                                             want_pdf=True, dpi=a.dpi)))
     p = sub.add_parser("preview")
     p.add_argument("deck")
     p.add_argument("-o", "--out", required=True)
     p.add_argument("--png", action="store_true")
     p.add_argument("--dpi", type=int, default=150)
-    p.set_defaults(fn=do_preview)
+    p.set_defaults(fn=lambda a: _emit(preview(a.deck, a.out, want_png=a.png, dpi=a.dpi)))
     args = ap.parse_args()
     args.fn(args)
-
-
-def do_office(args):
-    report = office(args.pptx, args.out, want_png=args.png or not args.pdf,
-                    want_pdf=args.pdf or True, dpi=args.dpi)
-    print(json.dumps(report, ensure_ascii=False, indent=2))
-
-
-def do_preview(args):
-    report = preview(args.deck, args.out, want_png=args.png, dpi=args.dpi)
-    print(json.dumps(report, ensure_ascii=False, indent=2))
 
 
 if __name__ == "__main__":

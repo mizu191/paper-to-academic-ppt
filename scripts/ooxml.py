@@ -46,8 +46,7 @@ def _choose_font(deck):
     cands += _CJK_CANDIDATES
     try:
         out = subprocess.run(["fc-list", ":lang=zh", "family"],
-                             capture_output=True, text=True, encoding="utf-8",
-                             errors="replace", timeout=30).stdout
+                             capture_output=True, text=True, timeout=30).stdout
         available = set()
         for line in out.splitlines():
             for fam in line.split(","):
@@ -113,6 +112,72 @@ def _pic(shape_id, name, rel_id, x, y, cx, cy):
     )
 
 
+def _image_dimensions(path):
+    """仅用标准库读取 PNG/JPEG 尺寸，供 contain 布局保持纵横比。"""
+    import struct
+    try:
+        with open(path, "rb") as f:
+            head = f.read(24)
+            if head.startswith(b"\x89PNG\r\n\x1a\n") and len(head) >= 24:
+                return struct.unpack(">II", head[16:24])
+            if head.startswith(b"\xff\xd8"):
+                f.seek(2)
+                while True:
+                    marker = f.read(2)
+                    if len(marker) != 2 or marker[0] != 0xFF:
+                        break
+                    code = marker[1]
+                    length_raw = f.read(2)
+                    if len(length_raw) != 2:
+                        break
+                    length = struct.unpack(">H", length_raw)[0]
+                    if code in (0xC0, 0xC1, 0xC2, 0xC3, 0xC5, 0xC6, 0xC7, 0xC9, 0xCA, 0xCB, 0xCD, 0xCE, 0xCF):
+                        data = f.read(5)
+                        h, w = struct.unpack(">HH", data[1:5])
+                        return w, h
+                    f.seek(length - 2, 1)
+    except Exception:  # noqa: BLE001
+        pass
+    return None
+
+
+def _fit_box(iw, ih, x, y, cx, cy):
+    if not iw or not ih:
+        return x, y, cx, cy
+    scale = min(cx / iw, cy / ih)
+    w, h = max(1, int(iw * scale)), max(1, int(ih * scale))
+    return x + int((cx - w) / 2), y + int((cy - h) / 2), w, h
+
+
+def _table(shape_id, name, x, y, cx, cy, data):
+    headers = [str(v) for v in data.get("headers", [])]
+    rows = [[str(v) for v in row] for row in data.get("rows", [])]
+    if not headers or any(len(row) != len(headers) for row in rows):
+        raise ValueError("表格 headers/rows 列数不一致")
+    nrows, ncols = len(rows) + 1, len(headers)
+    grid = "".join('<a:gridCol w="%d"/>' % int(cx / ncols) for _ in range(ncols))
+    all_rows = [headers] + rows
+    tr_xml = []
+    for r, row in enumerate(all_rows):
+        cells = []
+        for text in row:
+            cells.append(
+                '<a:tc><a:txBody><a:bodyPr/><a:lstStyle/><a:p>%s</a:p></a:txBody>'
+                '<a:tcPr marL="45720" marR="45720" marT="22860" marB="22860">'
+                '<a:solidFill><a:srgbClr val="%s"/></a:solidFill></a:tcPr></a:tc>'
+                % (_para([_cjk_run(text, 1200, bold=(r == 0))]),
+                   "D9E2F3" if r == 0 else "FFFFFF"))
+        tr_xml.append('<a:tr h="%d">%s</a:tr>' % (int(cy / nrows), "".join(cells)))
+    return (
+        '<p:graphicFrame><p:nvGraphicFramePr><p:cNvPr id="%d" name="%s"/>'
+        '<p:cNvGraphicFramePr/><p:nvPr/></p:nvGraphicFramePr>'
+        '<p:xfrm><a:off x="%d" y="%d"/><a:ext cx="%d" cy="%d"/></p:xfrm>'
+        '<a:graphic><a:graphicData uri="http://schemas.openxmlformats.org/drawingml/2006/table">'
+        '<a:tbl><a:tblPr firstRow="1" bandRow="1"/><a:tblGrid>%s</a:tblGrid>%s</a:tbl>'
+        '</a:graphicData></a:graphic></p:graphicFrame>'
+        % (shape_id, _e(name), x, y, cx, cy, grid, "".join(tr_xml)))
+
+
 def _slide_xml(slide, sx, sy, rels):
     """返回 (slide.xml, rels_dict)。rels_dict: rId -> (target, type, external?)"""
     kind = slide.get("kind", "content")
@@ -120,7 +185,7 @@ def _slide_xml(slide, sx, sy, rels):
     bullets = slide.get("bullets", []) or []
     image = slide.get("image")
     shapes = []
-    shape_id = 1
+    shape_id = 2  # 根 spTree 已使用 id=1
     rels = {}
 
     if kind == "title":
@@ -146,13 +211,48 @@ def _slide_xml(slide, sx, sy, rels):
         shapes.append(_textbox(shape_id, "Body", 600000, 1450000, sx - 1200000, 2400000,
                                body_paras, anchor="t"))
         shape_id += 1
-        # 图片（置于正文下方，避免 16:9 溢出）
-        if image and isinstance(image, dict) and image.get("path") and os.path.isfile(image["path"]):
-            ext = os.path.splitext(image["path"])[1].lower()
-            rn = "rId1"  # 图片始终是本 slide 的第一个关系（与 build() 的编号一致）
-            rels[rn] = (image["path"], "image")
-            shapes.append(_pic(shape_id, "Picture", rn, 600000, 4000000,
-                               sx - 1200000, 2600000))
+        # 图片/表格置于正文下方；多图网格、图片等比 contain。
+        items = []
+        if isinstance(image, dict):
+            items.append(image)
+        items.extend(x for x in (slide.get("images") or []) if isinstance(x, dict))
+        table = slide.get("table")
+        visual_y, visual_h = 3900000, max(500000, sy - 4400000)
+        visual_x, visual_w = 600000, sx - 1200000
+        if items and table:
+            visual_w = int(visual_w / 2) - 60000
+        if items:
+            cols = 1 if len(items) == 1 else 2
+            rows = (len(items) + cols - 1) // cols
+            gap = 60000
+            cell_w = int((visual_w - gap * (cols - 1)) / cols)
+            cell_h = int((visual_h - gap * (rows - 1)) / rows)
+            for item in items:
+                path = item.get("path")
+                if not path or not os.path.isfile(path):
+                    raise FileNotFoundError("图片不存在: %s" % path)
+                idx = len(rels)
+                rn = "rId%d" % (idx + 1)
+                rels[rn] = (path, "image")
+                col, row = idx % cols, idx // cols
+                x = visual_x + col * (cell_w + gap)
+                y = visual_y + row * (cell_h + gap)
+                dims = _image_dimensions(path)
+                px, py, pw, ph = _fit_box(dims[0] if dims else None,
+                                         dims[1] if dims else None, x, y, cell_w, cell_h)
+                shapes.append(_pic(shape_id, "Picture %d" % (idx + 1), rn, px, py, pw, ph))
+                shape_id += 1
+        if isinstance(table, dict):
+            tx = visual_x + visual_w + 120000 if items else visual_x
+            tw = visual_w if items else visual_w
+            shapes.append(_table(shape_id, "Table", tx, visual_y, tw, visual_h, table))
+            shape_id += 1
+        source = slide.get("source") if isinstance(slide.get("source"), dict) else {}
+        if source.get("locator"):
+            shapes.append(_textbox(shape_id, "Source", 600000, sy - 420000,
+                                   sx - 1200000, 260000,
+                                   [_para([_cjk_run("来源：%s" % source["locator"], 1000,
+                                                    color="595959")])]))
             shape_id += 1
 
     tree = (
@@ -170,8 +270,16 @@ def _slide_xml(slide, sx, sy, rels):
 
 def _notes_xml(slide):
     notes = slide.get("notes", "") or ""
-    if not notes:
-        notes = "（无备注）"
+    source = slide.get("source") if isinstance(slide.get("source"), dict) else {}
+    evidence = []
+    if source.get("locator"):
+        evidence.append("证据定位：%s" % source["locator"])
+    if source.get("page"):
+        evidence.append("论文页码：%s" % source["page"])
+    if source.get("quote"):
+        evidence.append("原文：%s" % source["quote"])
+    if evidence:
+        notes = (notes.strip() + "\n\n" if notes.strip() else "") + "\n".join(evidence)
     paras = []
     for line in notes.split("\n"):
         paras.append(_para([_cjk_run(line, 1400)]))
@@ -282,6 +390,8 @@ def build(deck, out_path, ratio="16:9", notes=True):
         n = i + 1
         xml, srels = _slide_xml(slide, sx, sy, media_files)
         parts["ppt/slides/slide%d.xml" % n] = xml
+        overrides.append('<Override PartName="/ppt/slides/slide%d.xml" '
+                         'ContentType="application/vnd.openxmlformats-officedocument.presentationml.slide+xml"/>' % n)
         # slide rels
         srels_xml = []
         rid = 1
@@ -311,6 +421,11 @@ def build(deck, out_path, ratio="16:9", notes=True):
                 + _rel("rId2", "http://schemas.openxmlformats.org/officeDocument/2006/relationships/slide",
                        "../slides/slide%d.xml" % n)
                 + '</Relationships>')
+        srels_xml.append(_rel(
+            "rId%d" % rid,
+            "http://schemas.openxmlformats.org/officeDocument/2006/relationships/slideLayout",
+            "../slideLayouts/slideLayout1.xml"))
+        rid += 1
         parts["ppt/slides/_rels/slide%d.xml.rels" % n] = (
             '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>'
             '<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">'
@@ -405,7 +520,8 @@ def build(deck, out_path, ratio="16:9", notes=True):
         + _rel("rId1", "http://schemas.openxmlformats.org/officeDocument/2006/relationships/slideMaster",
                "../slideMasters/slideMaster1.xml")
         + '</Relationships>')
-    parts["ppt/theme/theme1.xml"] = THEME
+    parts["ppt/theme/theme1.xml"] = THEME.replace(
+        'typeface="Microsoft YaHei"', 'typeface="%s"' % _e(FONT))
 
     # notes master
     parts["ppt/notesMasters/notesMaster1.xml"] = (

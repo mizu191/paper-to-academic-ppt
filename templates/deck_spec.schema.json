@@ -1,59 +1,93 @@
 {
-  "$comment": "deck.json 的页级大纲模板：每页一个主张，标题是结论句，source 挂论文定位符。此 schema 供 deck.py 与人工参照。",
+  "$comment": "deck.json 页级大纲与编辑映射。每页一个主张，标题为结论句，source 挂论文定位符。起始 deck 用 op/target 明确保留、编辑、替换、插入或删除。",
   "type": "object",
+  "required": ["slides"],
   "properties": {
     "meta": {
       "type": "object",
       "properties": {
-        "title": { "type": "string", "description": "汇报标题" },
-        "audience": { "type": "string", "description": "听众/场景" },
-        "duration_min": { "type": "number", "description": "预计时长（分钟）" },
-        "max_pages": { "type": "integer", "description": "页数上限" },
-        "language": { "type": "string", "enum": ["zh", "en"], "description": "输出语言" },
-        "source_paper": { "type": "string", "description": "论文文件路径或题名" },
-        "template": { "type": "string", "description": "模板 pptx 路径（可选）" }
+        "title": { "type": "string" },
+        "audience": { "type": "string", "description": "听众/场景；内容取舍需据此调整" },
+        "duration_min": { "type": "number" },
+        "slide_count": { "type": "integer", "minimum": 1, "description": "案例要求的精确页数" },
+        "max_pages": { "type": "integer", "minimum": 1, "description": "仅在案例给上限而非精确页数时使用" },
+        "language": { "type": "string", "enum": ["zh", "en"] },
+        "source_paper": { "type": "string" },
+        "template": { "type": "string", "description": "只提供 master/layout/theme 的模板；示例页会移除" },
+        "starting_deck": { "type": "string", "description": "需要编辑/适配的起始 PPTX；按 op/target 处理原页" },
+        "ratio": { "type": "string", "enum": ["16:9", "4:3"] },
+        "font": { "type": "string", "description": "仅无模板或案例明确指定时覆盖字体" }
       }
     },
     "slides": {
       "type": "array",
+      "minItems": 1,
       "items": {
         "type": "object",
         "required": ["id", "kind", "title"],
         "properties": {
           "id": { "type": "string" },
+          "op": { "type": "string", "enum": ["keep", "edit", "replace", "insert", "new", "delete"], "description": "起始 deck 默认 edit；纯模板/新建默认 new" },
+          "target": { "type": "integer", "minimum": 1, "description": "起始 deck 的1基页码" },
+          "after": { "type": "integer", "minimum": 0, "description": "insert 时插到该页之后" },
+          "layout": { "description": "layout 名称或索引；缺省按页型与占位符选择" },
           "kind": { "type": "string", "enum": ["title", "section", "content", "result", "figure", "table", "thankyou"] },
-          "title": { "type": "string", "description": "结论句标题（非名词短语）" },
+          "title": { "type": "string", "description": "结论句标题；keep/delete 页保留原标题用于核对" },
           "subtitle": { "type": "string" },
+          "seconds": { "type": "number", "description": "本页预计讲解秒数；固定时长案例应逐页填写" },
           "bullets": {
             "type": "array", "maxItems": 5,
             "items": { "type": "string" },
-            "description": "每条 ≤2 行；结果页必须含数值+单位+条件+图/表引用"
+            "description": "每条不超过2行；结果页含数值、单位、条件与图表引用"
           },
-          "image": {
-            "type": "object",
-            "properties": {
-              "path": { "type": "string" },
-              "caption": { "type": "string", "description": "保留原编号与图注" },
-              "kind": { "type": "string", "enum": ["data", "schematic", "table"], "description": "数据图/示意图/表格，示意图不得当实验数据" }
-            }
-          },
+          "image": { "$ref": "#/definitions/image" },
+          "images": { "type": "array", "items": { "$ref": "#/definitions/image" }, "description": "多图按网格等比适配" },
           "table": {
             "type": "object",
+            "required": ["headers", "rows"],
             "properties": {
-              "headers": { "type": "array", "items": { "type": "string" } },
+              "headers": { "type": "array", "minItems": 1, "items": { "type": "string" } },
               "rows": { "type": "array", "items": { "type": "array", "items": { "type": "string" } } }
             }
           },
-          "notes": { "type": "string", "description": "60–90 秒讲稿：过渡/强调/补充证据，不重复页面文字" },
-          "source": {
-            "type": "object",
-            "properties": {
-              "locator": { "type": "string", "description": "论文定位符，如 p3b2 / Fig.2 / Table.1 / §3.2" },
-              "quote": { "type": "string", "description": "被引用原句（逐字）" },
-              "page": { "type": "integer" }
+          "notes": { "type": "string", "description": "口语讲稿：过渡、强调、条件/限制与被追问补充；不复读 bullets" },
+          "uncertainty": { "type": "string", "description": "本页结论的不确定性或证据冲突" },
+          "source": { "$ref": "#/definitions/source" },
+          "claims": {
+            "type": "array",
+            "description": "一页有多个必须分别定位的关键论断时使用；生成 content_map 时逐项保留",
+            "items": {
+              "type": "object",
+              "properties": {
+                "text": { "type": "string" },
+                "locator": { "type": "string" },
+                "quote": { "type": "string" },
+                "page": { "type": "integer" }
+              }
             }
           }
         }
+      }
+    }
+  },
+  "definitions": {
+    "image": {
+      "type": "object",
+      "required": ["path"],
+      "properties": {
+        "path": { "type": "string" },
+        "caption": { "type": "string", "description": "保留原编号、图注与单位" },
+        "kind": { "type": "string", "enum": ["data", "schematic", "table"] },
+        "source_page": { "type": "integer" },
+        "bbox": { "type": "array", "items": { "type": "number" }, "description": "从整页渲染裁图时记录 [x0,y0,x1,y1]" }
+      }
+    },
+    "source": {
+      "type": "object",
+      "properties": {
+        "locator": { "type": "string", "description": "p<页>b<块> / Fig.X / Table.Y / 章节" },
+        "quote": { "type": "string", "description": "逐字原文，不由记忆补写" },
+        "page": { "type": "integer" }
       }
     }
   }

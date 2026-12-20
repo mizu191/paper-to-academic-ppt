@@ -12,23 +12,25 @@
 
 **用法（评测环境，Skill 安装于 `/skills/weekly-skill`，输入在 `/input/`）：**
 
-1. 读契约：读 `/input/case.json`（`case_id` 逐字复制；`output_contract` 字段与状态枚举以契约为准；材料路径以实际 `ls` 为准）。
+1. 读契约：读 `/input/case.json`（`case_id` 逐字复制；字段、枚举、精确页数与起始 deck 以契约为准），`run_case.py init` 立即写入诚实 `partial`。
 2. 建索引：`pdf_text.py extract` 把论文 PDF 转成带 `p<页>b<块>` 定位符的文本块。
 3. 提主线：抽问题→缺口→方法→结果→结论→局限，写成 `outline.json`。
 4. 页级设计：每页一个主张，标题是结论句，正文 ≤5 条且 ≤2 行，结果页带数值+条件+图/表引用，写成 `deck.json`。
-5. 生成：`deck.py build` 生成可编辑 `.pptx`（有模板则基于模板填占位符；无 python-pptx 时走 `ooxml.py` 无依赖兜底）+ 讲稿备注（补充过渡/强调/证据，不重复页面文字）。
-6. 渲染：`render.py office` 用 soffice→PDF→PNG 出真实预览；缺失时 `render.py preview` 出 SVG 兜底。
-7. 组装：写 `/app/output/result.json`（`case_id` + `status` + `editable_source` + `export_artifact` + `content_map` + `compliance_checks` + `exceptions` + `uncertainties` + `change_log`）。
-8. 机检：`contract.py check --normalize`、`evidence.py verify`、`quality.py check` 逐条清零或如实标注。
+5. 生成：`deck.py build` 区分纯模板与起始 deck；前者移除示例页并继承 layout 占位符，后者按 `op/target` 保留、编辑、替换、插入或删除原页。多图等比 contain，表格为原生可编辑对象，备注自动附证据定位。
+6. 渲染：`render.py office` 用 soffice→PDF→PNG 出当前 PPTX 的真实预览，核对三者页数与输入哈希；无 Office 时只能给明确标注的 spec 诊断 PDF/PNG，状态保持 `partial`。
+7. 组装：`deck.py evidence` 从同一 deck spec 生成 `content_map` 与引语清单，`run_case.py finalize` 原子汇总 `result.json` 及实测报告。
+8. 机检：`contract.py check`、`evidence.py verify`、`quality.py check` 均返回真实退出码；逐条修复或如实降级，不用 `|| true` 吞错。
 
 **输入**：论文 PDF/文本 + 案例契约（含听众/时长/页数上限/模板/语言）。**输出**：可编辑演示源文件 + 真实渲染 PDF/PNG 预览 + 页级证据映射 + 渲染与版本记录。
 
-**适用条件**：论文正文可抽取（有文字层或可 OCR）时效果最佳；扫描件/加密/图片型表格/字体缺失等异常有明确的降级路径（见 SKILL.md 第 11 节）。全部脚本为 Python 3.10+ 标准库可运行，≤50 个文本文件、单文件 ≤500KB、总计 ≤2MB、无符号链接。
+**适用条件**：论文正文可抽取（有文字层或可 OCR）时效果最佳；扫描件/加密/图片型表格/字体缺失等异常有明确的降级路径（见 SKILL.md 第 11 节）。检查器使用 Python 3.10+ 标准库；模板/起始 deck 主路径依赖 python-pptx，无模板时可走 OOXML 回退，Office 渲染依赖 soffice 与 pdftoppm/mutool。提交包保持文本资源、无符号链接、无预备答案与二进制成品。
 
 ## 好效果
 
-方法层面的改进点：① 证据映射与页结构分离——先建 `blocks.json` 定位符索引，再逐页挂图/表/章节引用，避免「讲到第三页引用的其实是不存在的图」；② 讲稿备注与页面内容分离生成——备注写过渡、强调与补充证据，不复读页面；③ 模板约束内置——基于模板占位符填充并保留母版/配色/页脚，长标题、多图、大表有处理规则；④ 全程诚实标注——`not_reported`/`unable`/`conflict` 与两处原文，缺失不补 0、不补默认值。
+方法层面的改进点：① 证据映射与页结构分离——先建 `blocks.json` 定位符索引，再逐页挂图/表/章节引用，错误定位符不会被其他页的偶然命中掩盖；② 讲稿备注与页面内容分离——备注写过渡、强调与补充证据，并自动附定位符和原文；③ 模板与起始 deck 分开处理——模板示例页被清理，原 deck 按页操作且核验最终页数，layout 样式不被硬编码覆盖；④ 图片与表格成为真实可编辑对象，缺图、越界、空备注和页数不符均进入失败报告；⑤ 渲染与结果状态绑定——只接受当前 PPTX 的导出件，页数、哈希和字体留痕，未完成 Office 验收时保持 `partial`。
 
 效果可验证：`contract.py check` 给出结果契约的缺项数（目标 0）；`evidence.py verify` 给出引语逐字命中比例；`quality.py check` 给出页数、每页字数、图表编号对应、标题是否为结论句的实测值；`gain_report.py` 在同一案例、同一模板、同一版本下对照基线，量化 `contract_problems`、`locator_coverage`、`evidence_exactness`、`honesty_labelling`、`fabrication_risk` 五项变化。跑不出基线时只报绝对指标并在 `limitations` 说明对照条件不满足，不编造基线数字。
 
-（以上为方案与机检说明；正式案例的白板与对照结果由平台统一运行固定案例得出，本提交不预先生成正式答案。）
+本地合成验证覆盖四轮：真实 python-pptx 1.0.2 模板与起始 deck、双图/4 图/表格/4:3、多个插入与删除、固定页数与时长、OOXML 回退、结果契约、错误定位符、缺图/空备注/陈旧 PDF 负例、两次构建一致性及端到端结果汇总；最终连续重跑均返回 0。测试另生成并目检了真实 PDF/PNG 诊断预览。本机没有 soffice，PowerPoint COM 导出两次返回 `0x80070570`，因此不把本地 Office 渲染记为通过，官方运行仍需完成该项实测。
+
+（以上为方案与本地合成机检说明；正式案例的白板、Office 渲染与对照结果由平台统一运行固定案例得出，本提交不预先生成正式答案，也不宣称尚未测得的分数增益。）

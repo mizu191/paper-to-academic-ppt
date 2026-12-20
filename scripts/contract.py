@@ -117,12 +117,49 @@ def resolve_status(status, status_enum):
     alias = STATUS_ALIASES.get(str(status).lower())
     if alias and alias in status_enum:
         return alias
+    # 输入是规范值、契约使用同义枚举时，映射到契约值。
+    canonical = alias or (str(status).lower() if str(status).lower() in
+                          {"ok", "partial", "unable", "input_error"} else None)
+    if canonical:
+        for option in status_enum:
+            if STATUS_ALIASES.get(str(option).lower()) == canonical:
+                return option
     # 契约枚举没匹配到就保留原值（由校验报 problem）
     return status
 
 
-def check_result(result, required, status_enum):
+def find_case_id(case_path):
+    if not case_path or not os.path.isfile(case_path):
+        return None
+    try:
+        case = load_json(case_path)
+        for key in ("case_id", "caseId", "case-id"):
+            value = _walk(case, key)
+            if value is not None:
+                return value
+        return case.get("id") if isinstance(case, dict) else None
+    except Exception:  # noqa: BLE001
+        return None
+
+
+def _collect_paths(value, key=None):
+    paths = []
+    path_keys = {"path", "file", "artifact", "pdf", "png", "preview", "previews", "files"}
+    if isinstance(value, str) and (key in path_keys or key is None):
+        paths.append(value)
+    elif isinstance(value, dict):
+        for k, v in value.items():
+            if k in path_keys or isinstance(v, (dict, list)):
+                paths.extend(_collect_paths(v, k))
+    elif isinstance(value, list):
+        for item in value:
+            paths.extend(_collect_paths(item, key))
+    return [p for p in paths if p]
+
+
+def check_result(result, required, status_enum, base_dir=None, expected_case_id=None):
     problems, notes = [], []
+    base_dir = base_dir or os.getcwd()
 
     # 顶层是对象
     if not isinstance(result, dict):
@@ -137,39 +174,44 @@ def check_result(result, required, status_enum):
 
     # case_id
     cid = result.get("case_id")
-    if cid is None or (isinstance(cid, str) and not cid.strip()):
+    if not isinstance(cid, str) or not cid.strip():
         problems.append("case_id 必须为非空字符串且逐字来自案例")
+    elif expected_case_id is not None and cid != str(expected_case_id):
+        problems.append("case_id 与案例不一致：%r != %r" % (cid, expected_case_id))
 
     # status
     st = result.get("status")
-    if st is not None and status_enum:
-        norm = resolve_status(st, status_enum)
-        if norm not in status_enum:
-            problems.append("status=%r 不在契约枚举 %s" % (st, status_enum))
+    norm = resolve_status(st, status_enum) if st is not None else None
+    if st is not None and status_enum and norm not in status_enum:
+        problems.append("status=%r 不在契约枚举 %s" % (st, status_enum))
 
-    # editable_source / export_artifact：引用文件要真实存在
+    # editable_source / export_artifact：引用文件要真实存在，空对象不算产物
+    artifact_paths = {}
     for field in ("editable_source", "export_artifact"):
         v = result.get(field)
         if v is None:
             continue
-        paths = []
-        if isinstance(v, str):
-            paths.append(v)
-        elif isinstance(v, dict):
-            for k in ("path", "file", "artifact"):
-                if isinstance(v.get(k), str):
-                    paths.append(v[k])
-        elif isinstance(v, list):
-            for item in v:
-                if isinstance(item, str):
-                    paths.append(item)
-                elif isinstance(item, dict):
-                    for k in ("path", "file", "artifact"):
-                        if isinstance(item.get(k), str):
-                            paths.append(item[k])
+        paths = _collect_paths(v)
+        artifact_paths[field] = paths
+        if not paths:
+            problems.append("%s 未给出可核验文件路径" % field)
         for p in paths:
-            if p and not os.path.isfile(p):
-                problems.append("%s 引用的文件不存在: %s" % (field, p))
+            resolved = p if os.path.isabs(p) else os.path.join(base_dir, p)
+            if not os.path.isfile(resolved) or os.path.getsize(resolved) == 0:
+                problems.append("%s 引用的文件不存在或为空: %s" % (field, p))
+
+    if norm == "ok":
+        source_paths = artifact_paths.get("editable_source", [])
+        export_paths = artifact_paths.get("export_artifact", [])
+        if source_paths and not any(p.lower().endswith(".pptx") for p in source_paths):
+            problems.append("status=ok 但 editable_source 不含可编辑 PPTX")
+        if export_paths and not any(p.lower().endswith((".pdf", ".png", ".jpg", ".jpeg"))
+                                    for p in export_paths):
+            problems.append("status=ok 但 export_artifact 不含真实 PDF/PNG 导出件")
+        if not result.get("content_map"):
+            problems.append("status=ok 但 content_map 为空")
+        if result.get("exceptions"):
+            problems.append("status=ok 与 exceptions 并存；关键失败应降为 partial")
 
     # content_map：非空时每项要有定位信息
     cm = result.get("content_map")
@@ -209,7 +251,9 @@ def normalize(result, required, status_enum):
 def cmd_check(args):
     result = load_json(args.result)
     required, status_enum, notes = load_contract(args.case, args.schema)
-    problems, cnotes = check_result(result, required, status_enum)
+    problems, cnotes = check_result(
+        result, required, status_enum, base_dir=os.path.dirname(os.path.abspath(args.result)),
+        expected_case_id=find_case_id(args.case))
     notes += cnotes
     if args.normalize:
         result = normalize(result, required, status_enum)
@@ -241,8 +285,8 @@ def cmd_stub(args):
     required, status_enum, notes = load_contract(args.case, args.schema)
     stub = {f: None for f in required}
     stub.update({
-        "case_id": "",
-        "status": status_enum[0] if status_enum else "partial",
+        "case_id": find_case_id(args.case) or "",
+        "status": "partial" if "partial" in status_enum else (status_enum[0] if status_enum else "partial"),
         "editable_source": None,
         "export_artifact": None,
         "content_map": [],

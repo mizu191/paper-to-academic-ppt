@@ -15,13 +15,25 @@
     "status": { "type": "string", "enum": ["ok", "partial", "unable", "input_error"] },
     "editable_source": {
       "type": "object",
-      "description": "可编辑源文件（.pptx/.svg/.docx）路径与说明",
-      "properties": { "path": { "type": "string" }, "format": { "type": "string" }, "notes": { "type": "string" } }
+      "description": "可编辑 PPTX 路径、格式、大小、SHA256 与说明",
+      "properties": { "path": { "type": "string" }, "format": { "type": "string" }, "bytes": { "type": "integer" }, "sha256": { "type": "string" }, "notes": { "type": "string" } }
     },
     "export_artifact": {
       "type": "object",
-      "description": "导出件（PNG/PDF）路径、尺寸、dpi、渲染引擎",
-      "properties": { "path": { "type": "string" }, "size": { "type": "string" }, "dpi": { "type": "integer" }, "engine": { "type": "string" } }
+      "description": "当前 PPTX 的 PDF 与逐页 PNG、页数、字体、dpi、渲染引擎和 Office 验收状态",
+      "properties": {
+        "path": { "type": "string" },
+        "previews": { "type": "array", "items": { "type": "string" } },
+        "files": { "type": "array", "items": { "type": "string" } },
+        "dpi": { "type": "integer" },
+        "engine": { "type": "string" },
+        "pptx_pages": { "type": "integer" },
+        "pdf_pages": { "type": "integer" },
+        "png_pages": { "type": "integer" },
+        "office_verified": { "type": "boolean" },
+        "input_sha256": { "type": "string" },
+        "pdf_sha256": { "type": "string" }
+      }
     },
     "content_map": {
       "type": "array",

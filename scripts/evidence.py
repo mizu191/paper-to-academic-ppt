@@ -47,17 +47,28 @@ def verify(blocks, quotes):
             entry["status"] = "empty_quote"
             report.append(entry)
             continue
-        # 优先在给定 locator 下找
+        # 指定 locator 时必须在该定位符命中；其他位置命中只能作为诊断。
         loc = q.get("locator")
         hit_loc = None
-        if loc and loc in idx:
+        other_loc = None
+        if loc:
+            if loc not in idx:
+                entry["status"] = "locator_not_found"
+                entry["locator"] = loc
+                report.append(entry)
+                continue
             if nq in idx[loc]:
                 hit_loc = loc
-        if not hit_loc:
-            for l, t in idx.items():
-                if nq in t:
-                    hit_loc = l
-                    break
+            else:
+                other_loc = next((l for l, t in idx.items() if nq in t), None)
+                entry["status"] = "locator_mismatch"
+                entry["locator"] = loc
+                if other_loc:
+                    entry["other_locator"] = other_loc
+                report.append(entry)
+                continue
+        else:
+            hit_loc = next((l for l, t in idx.items() if nq in t), None)
         if hit_loc:
             entry["status"] = "found"
             entry["locator"] = hit_loc
@@ -123,7 +134,7 @@ def main():
             json.dump(out, f, ensure_ascii=False, indent=2)
     print(json.dumps(out, ensure_ascii=False, indent=2) if args.json
           else "found %d/%d" % (found, total))
-    sys.exit(0 if found == total else 0)
+    sys.exit(0 if total > 0 and found == total else 1)
 
 
 if __name__ == "__main__":

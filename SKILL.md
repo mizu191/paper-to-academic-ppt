@@ -1,199 +1,201 @@
 ---
 name: paper-to-academic-ppt
 description: >
-  把一篇科研论文或研究材料（PDF/文本）转成可讲、可核验、可编辑的学术汇报 PPT。适用于「论文转学术 PPT」类任务：
-  从论文提取论证主线（问题—方法—结果—局限），设计页级主张与图表引用，按给定模板生成可编辑演示文件与讲稿备注，
-  并为每页保留论文定位符与真实渲染预览。触发词：论文转PPT、文献汇报、组会PPT、答辩PPT、paper to slides。
+  把科研论文或研究材料（PDF/文本）转成可讲、可核验、可编辑的学术汇报 PPT。适用于「论文转学术 PPT」、文献汇报、组会 PPT、答辩 PPT、paper to slides：提取论证主线，设计页级主张与图表引用，按模板或起始 deck 生成可编辑演示与讲稿备注，并保留逐页证据定位和渲染核验。不用于普通论文摘要、纯科研绘图或无材料依据的自动写稿。
 ---
 
 # 论文转学术 PPT（作者型 Skill）
 
-本 Skill 是**作者型流程**：由 agent 读材料、做判断、写结果；`scripts/` 只负责机检与渲染。
-核心承诺：**每一页一个主张，每一条结论都回到论文的定位符，交付可编辑源文件 + 真实渲染预览。**
+本 Skill 是**作者型流程**：agent 读材料、做判断、写科学内容；`scripts/` 负责确定性生成、渲染与机检。
+核心承诺：**每页一个主张，每条结论回到论文定位符，交付可编辑源文件 + 可核验的 PDF/PNG 预览。**
 
-## 0. 第一步永远是读案例契约（禁止跳过）
+## 0. 先读案例契约并落盘部分结果
 
-评测环境里输入在 `/input/`，Skill 安装在 `/skills/weekly-skill`。先确认环境与契约：
+评测环境输入在 `/input/`，Skill 在 `/skills/weekly-skill`，工作目录 `/app/work`，最终产物 `/app/output`。
 
 ```bash
 SKILL_DIR=${SKILL_DIR:-/skills/weekly-skill}
-[ -d "$SKILL_DIR" ] || SKILL_DIR=$(dirname "$(find / -name SKILL.md -not -path '*/node_modules/*' 2>/dev/null | grep -iE 'weekly|skill' | head -1)")
-ls -la /input/ 2>/dev/null; ls -la /app/work 2>/dev/null
-python3 "$SKILL_DIR/scripts/case.py" read /input/case.json
-python3 "$SKILL_DIR/scripts/case.py" list /input/case.json
+mkdir -p /app/work /app/output
+ls -la /input/ /app/work
+python3 - <<'PY'
+import json, pathlib
+p = pathlib.Path('/input/case.json')
+print(p.read_text(encoding='utf-8')[:5000] if p.is_file() else 'NO /input/case.json')
+PY
+python3 "$SKILL_DIR/scripts/run_case.py" init \
+  --case /input/case.json --outdir /app/output --workdir /app/work
 ```
 
-要点：
+- `case_id` 逐字复制；读不到就报 `input_error`，不自行编号。
+- `output_contract`、状态枚举、材料路径、模板/起始 deck、听众、语言、**精确页数或页数上限**、时长均以案例为准。
+- 材料路径以实际文件为准；契约与本 Skill 冲突时遵循契约，并记录差异。
+- `run_case.py init` 先写诚实的 `partial`，后续原子更新并在 `/app/work/result.prev.json` 留上一版。任何中断都应保留真实部分结果，而非空壳成功。
 
-- `case_id` 必须**逐字**复制进结果，绝不自行编号；读不到就报 `input_error`，不要猜。
-- 案例契约（case.json 里的 output_contract / 输出字段 / 状态枚举 / 材料路径 / 模板 / 听众 / 时长 / 页数上限 / 语言）**优先于**本 Skill 的措辞。字段名与枚举值以契约为准。
-- 材料路径以实际 `ls` 结果为准；题面提到的文件名可能不存在，读实际文件而非凭标签假设内容。
-- 若契约与本 Skill 冲突，以契约为准，并在 `exceptions`/`limitations` 说明差异。
+## 1. 学术 PPT 是论证重组，不是论文缩略版
 
-## 1. 总则：学术 PPT 不是论文缩略版
+1. 主线与论文贡献一致：问题→缺口→方法→关键结果→结论→局限，不按章节顺序搬运。
+2. 每页只表达一个主张，标题写成完整结论句；正文只保留支撑该主张的最少素材。
+3. 数值、单位、条件、方法名与论文一致；每页内容可回溯到图/表/页块/章节。
+4. 区分作者结果、他人结果、示意图与实验数据；不把示意图当实验证据。
 
-论文是连续叙述，PPT 是页级离散表达。转换是**结构重写**，不是分段粘贴。三条硬标准：
-
-1. **主线与论文贡献一致**：按论证链排序（问题→缺口→方法→关键结果→结论→局限），不按论文章节顺序搬运。
-2. **每页证据可回溯**：每页结论挂到论文的图/表/章节/页码定位符，数值、单位、方法名逐字一致。
-3. **成品可打开、可放映、可编辑**：源文件可逐页编辑，另有真实渲染的 PDF/PNG 预览可复核。
-
-**每页只允许一个主张**：标题是那个主张的完整结论句（不是名词，如「方法二」）；正文只放支撑它的最少素材。
-
-## 2. 主线提取（先建索引，再取块）
+## 2. 建索引，再提取论证主线
 
 ```bash
-python3 "$SKILL_DIR/scripts/pdf_text.py" extract <论文文件> -o /app/work/blocks.json --text /app/work/paper.txt
+python3 "$SKILL_DIR/scripts/pdf_text.py" extract <论文文件> \
+  -o /app/work/blocks.json --text /app/work/paper.txt
 ```
 
-- 先产出 `blocks.json`（每页若干块，定位符形如 `p<页>b<块>`）与纯文本，再按需取块；**大材料不要整篇塞进上下文**。
-- 抽论证链并写 `/app/work/outline.json`：
-  - `question`：要解决的问题（原句/定位符）
-  - `gap`：现有方法的缺口或研究动机
-  - `method`：核心做法（对象、模型、算法、实验设计）
-  - `results`：关键结果，**数值+单位+条件逐字复制**，每条挂图/表/节定位符
-  - `conclusion`：作者自己的结论
-  - `limitations`：局限、假设、适用范围
-- 区分**主结论**与**支撑性细节**：只让主结论上页，细节进备注或备用页。
+- `blocks.json` 提供 `p<页>b<块>` 定位符；大材料按需取块，不整篇塞入上下文。
+- 写 `/app/work/outline.json`：`question`、`gap`、`method`、`results`、`conclusion`、`limitations`。
+- 结果项保留原文数值、单位、实验条件和定位符；主结论上页，支撑细节进备注或备用页。
+- 论文未报告的信息写 `not_reported`；冲突写 `conflict` 并保留两处原文，不补默认值。
 
-## 3. 页级设计（写 deck spec）
+## 3. 页级设计与模板检查
 
-按听众、时长、页数上限（契约给出）规划页序。经验法则：页数 ≈ 分钟数×1~1.5；超上限就删页，不缩字号硬塞。
+按听众、时长和案例页数设计 `/app/work/deck.json`，schema 见 `templates/deck_spec.schema.json`。
 
-每页写进 `/app/work/deck.json`（schema 见 `templates/deck_spec.schema.json`）：
-
-- `title`：结论句（完整主谓宾，能独立读出本页主张）。
-- `bullets`：≤5 条、每条 ≤2 行；结果页必须带**数值 + 条件 + 图/表引用**。
-- `image`/`table`：从论文提取的真实图/表（见 §4）。
-- `notes`：讲稿备注（见 §6）。
-- `source`：本页主张的证据定位符与引用原文。
-
-页型建议：封面（题目/来源/汇报人/日期）→ 背景与问题 → 缺口/动机 → 方法（1–2 页）→ 结果（每项关键结果一页）→ 讨论/局限 → 结论 → 备用页。
-
-## 4. 图表引用与证据保留（防张冠李戴）
-
-- 图/表**直接从论文 PDF 提取**，**不重画数值**：
-  - `pdf_text.py figures <pdf> -o /app/work/figures` 提取内嵌位图、整页渲染 PNG（供裁取矢量图）、并定位图/表注（`figures.json` 里的 `captions`，含页码与 bbox）。
-  - 优先取原图；原图为矢量或无独立位图时，用整页渲染按图注 bbox 裁切。
-  - 保留原编号、图注、坐标轴、单位、色标、统计量；`content_map` 里写清 `Fig.X / Table.Y / p<页>b<块>`。
-- 示意图（schematic）与实验数据（data）分开标注；**示意图不得当实验数据展示**，他人结果不得当本文结果。
-- 每条结果页 `source` 写清：图/表编号 + 页码/定位符 + 被引用原句；正文里引用 `Fig. X` 前先确认 X 真的存在。
-- 数值与单位在搬运中**逐字**核对：单位缺失就不补，样本量没写就不写，缺失记 `not_reported`。
-
-## 5. 模板约束与版面适配
-
-- 若契约提供模板（.pptx/.potx），**基于模板填充占位符**，保留母版、标题/页脚、配色与字号层级；不覆盖模板样式。
-- 长标题换行/缩写，多图并列用等宽网格，大表拆成关键行或放大关键列。
-- 避免文本溢出：16:9 正文区正文一般 ≤120 汉字/页，超过就删 bullet 或拆页；不得依赖自动缩放把字号压到看不清。
-- 字体：优先用模板声明的字体；无模板时用 `deck meta.font` 或环境变量 `PPT_FONT` 指定，脚本会自动用 `fc-list` 探测可用中文字体（Noto Sans CJK SC 等），避免 Linux/换机渲染时中文回退崩版；导出后若字体仍被替换，在 `compliance_checks` 记录实际所用字体。
-
-## 6. 讲稿备注（与页面分离，不重复页面文字）
-
-每页 `notes` 写 60–90 秒口语稿（约 180–260 字），内容要**补充页面没有的东西**：过渡句、强调点、被追问时的补充证据与条件/限制。备注里保留证据定位符，便于临场核对。
-
-## 7. 生成可编辑源文件 + 真实预览
+- 精确页数写 `meta.slide_count`；只有上限才写 `meta.max_pages`。固定时长时为每页写 `seconds`，总和须接近目标。
+- `title` 为结论句；`bullets` ≤5 条、每条 ≤2 行；结果页含数值、条件、单位和图/表引用。
+- `source` 写 `locator` + 逐字 `quote` + 论文页码；一页有多个独立关键论断时用 `claims` 分别定位。
+- `notes` 写讲稿；`image`/`images` 与 `table` 只放本页必需证据。
+- 先用 `deck.py inspect` 读取实际母版、layout、占位符与原页，不猜模板结构：
 
 ```bash
-python3 "$SKILL_DIR/scripts/deck.py" build /app/work/deck.json -o /app/output/deck.pptx \
-  --template <模板pptx(可选)> --notes --check
-python3 "$SKILL_DIR/scripts/render.py" office /app/output/deck.pptx -o /app/output/preview --png --pdf
+python3 "$SKILL_DIR/scripts/deck.py" inspect <模板或起始deck.pptx> \
+  > /app/work/template_inspect.json
 ```
 
-- `deck.py build` 优先用 python-pptx（有模板时必需；缺则 `pip3 install python-pptx`）；无网络且无 python-pptx 时走 `ooxml.py` 无依赖回退；两者都不可用时如实写入 `exceptions`，不得假装成功。
-- 渲染：`soffice --headless --convert-to pdf` 后 `pdftoppm -r 150 -png`；soffice 缺失时用 `render.py preview` 从 deck spec 直接出 SVG 兜底，并在 `exceptions` 说明。
-- **生成后重开验证**：`deck.py check <pptx>` 确认可打开、可编辑、页数/备注/图片齐全；渲染出的每页 PNG 抽检是否有溢出/遮挡/缺图。
+**纯模板**只提供 master/layout/theme，可放 `meta.template` 或命令行 `--template`；生成器移除模板示例页，按页型选择 layout，并继承其占位符样式。
+**起始 deck**需要编辑/适配，放 `meta.starting_deck` 或用 `--start-deck`；逐页明确操作：
 
-## 8. 组装 result.json（唯一主结果）
+- `keep`：保留 `target` 原页，不重写；
+- `edit`：只更新给出的字段，保留原 layout/master；
+- `replace`：清空原页正文内容后重建，保留 layout/master 与页脚占位符；
+- `insert`：新增页并用 `after` 指定位置；
+- `delete`：删除 `target` 页。
 
-契约字段以 case.json 为准；以下为默认 artifact 契约（`contract.py stub` 会生成空模板）：
+`target` 是起始 deck 的 1 基页码。最终页数必须再次核对，不能把新页盲目追加到原 deck 后面。
 
-| 字段 | 要求 |
-|-|-|
-| `case_id` | 原样复制案例 id |
-| `status` | 契约枚举；默认 `ok`/`partial`/`unable`/`input_error` |
-| `editable_source` | 可编辑源文件路径 + 格式 + 说明 |
-| `export_artifact` | 导出件路径、尺寸、dpi、渲染引擎 |
-| `content_map` | 每页关键元素 → 论文定位符（`p<页>b<块>` / `Fig.X` / `Table.Y` / 章节） |
-| `compliance_checks` | 每条规则的**实测值**与判定（页数、每页字数、图表编号对应、字体、可打开性），不要写「符合要求」，写数字 |
-| `exceptions` | 做不到的、材料缺失、渲染失败，逐条 |
-| `uncertainties` | 无法确认/冲突处及两处原文 |
-| `change_log` | 增量修改记录 |
+## 4. 图表提取与证据保留
 
-写入 `/app/output/result.json`；若存在 `/app/outputs`，同时镜像一份 `/app/outputs/result.json`。
+- 只提取本页实际需要的图/表，不重画论文数值；保留编号、图注、坐标轴、单位、色标和统计量。
+- 可用 `pdf_text.py images` 查看嵌入图片；需要矢量图或整页裁切时，仅对相关页用 `pdftoppm`/`pdfimages`/PDF 裁剪工具。不要为每篇论文强制整册渲染，避免耗尽时间。
+- 多图用 `images` 数组，生成器做网格和等比 contain；表格用 `headers`/`rows` 生成原生可编辑表格，大表先提炼或拆页。
+- 图片缺失、无法辨认或只是图片型表格时如实标记；不手造行列，不用相近图替代。
 
-**诚实状态**：未报告写 `not_reported`、无法判断写 `unable`、材料冲突写 `conflict` 并给两处原文；缺失不是 0、不是默认值、不是常识补齐。定位符只能来自真的读过的文件。**result.json 必须是合并后的唯一主结果**，不交阶段性草稿、不交空壳。
+## 5. 版面与字体
 
-## 9. 机检与自检（先跑命令，再改内容）
+- 模板模式不覆盖模板标题颜色、字号和母版装饰；无模板时才使用 `meta.font`/`PPT_FONT` 或生成器默认样式。
+- 长标题先压缩论断，不依赖自动缩字硬塞；一页文字过多时删 bullet 或拆页。
+- 正文、图片、表格和来源标签必须留在页面边界内；图片不能只限制高度而横向溢出。
+- 导出后记录实际 PDF 字体；字体替换影响版面时降级并在 `exceptions` 说明。
+
+## 6. 讲稿备注
+
+每个内容页写口语讲稿，补充页面没有的过渡、强调、适用条件、局限和可能追问，不复读 bullets。按 `seconds` 控制长度，所有页时长之和与案例目标一致。
+`deck.py` 会把 `source.locator`、页码、原文和 `uncertainty` 追加到 PPT 讲稿备注；这不替代 agent 写 `notes`。备注默认开启，`--no-notes` 仅在契约明确允许时使用。
+
+## 7. 生成、重开检查与真实渲染
+
+纯模板/新建：
 
 ```bash
-python3 "$SKILL_DIR/scripts/contract.py" check /app/output/result.json --normalize
-python3 "$SKILL_DIR/scripts/evidence.py" verify /app/work/blocks.json /app/work/quotes.json 2>/dev/null || true
-python3 "$SKILL_DIR/scripts/quality.py" check /app/work/deck.json /app/work/paper.txt 2>/dev/null || true
-ls -la /app/output 2>/dev/null
+python3 "$SKILL_DIR/scripts/deck.py" build /app/work/deck.json \
+  -o /app/output/deck.pptx --template <模板pptx> \
+  --check --report /app/work/build.json
 ```
 
-- `contract.py check` 的 problems 必须清空，notes 逐条回应；`--normalize` 会规范化枚举/缺失字段。
-- 每条报错要么修掉，要么写进 `uncertainties`/`exceptions` 并说明原因。
-- 声称存在的文件，`ls` 必须真的看得到；预览是磁盘上真实文件，不是「应该有」。
+起始 deck 改用 `--start-deck <起始pptx>`；无模板时省略两个参数。备注无需额外 `--notes`。
 
-## 10. 时间与请求预算（先保交付，再谈完美）
+```bash
+python3 "$SKILL_DIR/scripts/render.py" office /app/output/deck.pptx \
+  -o /app/output/preview --png --pdf > /app/work/render.json
+```
 
-硬约束：**64 次模型请求、900 秒、单次回答 ≤16384 tokens**。分配：
+- 主路径使用 `python-pptx`；模板/起始 deck 必须走主路径。无 `python-pptx` 且无模板时才可完整使用 OOXML 回退；提供模板却未应用时必须 `partial`。
+- `build --check` 检查 PPTX 包结构、slideLayout 关系、形状 ID、页数、标题、图片、原生表格、备注与页面边界；失败返回非零。
+- Office 渲染只接受本次 `soffice` 产生的同名 PDF，并核对 PPTX/PDF/PNG 页数与输入哈希；不挑选目录中的旧 PDF。
+- `soffice` 不可用时可运行 `render.py preview` 生成 **deck spec 诊断 PDF/PNG**，但它不证明 PPTX 的 Office 版面已验收，`status` 必须为 `partial`。
+- 逐页 PNG 仍须人工/视觉抽检，尤其检查文字溢出、遮挡、图注与模板页脚。
 
-- 读契约 + 建索引 ≤5%：落盘 `blocks.json`。
-- 抽取/设计 ≤55%：`outline.json` + `deck.json`。
-- **第一版完整 result.json ≤70%（约 10 分钟）**：契约字段齐全，允许部分字段为 `partial`。
-- 剩余时间校对补漏：覆盖写 result.json，保留 `change_log`/`uncertainties` 增量。
+## 8. 生成证据映射与唯一主结果
 
-规则：每次覆盖 result.json 前备份到 `/app/work/result.prev.json`；值不值得再花一次请求的判据是——这次调用能否让某个字段从 `not_reported`/`partial` 变成有据可查的值；不能就停手写 limitations。单次回答保持简短（≤300 字），能一次 `python3 脚本` 解决就不要拆多轮。
+```bash
+python3 "$SKILL_DIR/scripts/deck.py" evidence /app/work/deck.json \
+  --map-out /app/work/content_map.json --quotes-out /app/work/quotes.json
+python3 "$SKILL_DIR/scripts/quality.py" check /app/work/deck.json /app/work/paper.txt \
+  --blocks /app/work/blocks.json --json --out /app/work/quality.json
+python3 "$SKILL_DIR/scripts/evidence.py" verify /app/work/blocks.json /app/work/quotes.json \
+  --out /app/work/evidence.json
+python3 "$SKILL_DIR/scripts/run_case.py" finalize \
+  --case /input/case.json --deck /app/work/deck.json --pptx /app/output/deck.pptx \
+  --build-report /app/work/build.json --render-report /app/work/render.json \
+  --quality-report /app/work/quality.json --evidence-report /app/work/evidence.json \
+  --outdir /app/output --workdir /app/work
+```
+
+默认主字段：`case_id`、`status`、`editable_source`、`export_artifact`、`content_map`、`compliance_checks`、`exceptions`，并保留 `uncertainties`、`change_log`、`limitations`、`metadata`；案例有额外字段时按契约补齐。
+`content_map` 与引语清单直接来自同一 deck spec，避免 PPT 与映射漂移。`run_case.py` 汇总实测页数、字体、哈希、证据命中和异常；若存在 `/app/outputs`，镜像 `result.json`。
+
+## 9. 最终机检，不吞错
+
+```bash
+python3 "$SKILL_DIR/scripts/contract.py" check /app/output/result.json \
+  --case /input/case.json --normalize
+ls -la /app/output /app/output/preview
+```
+
+- 不使用 `|| true` 隐藏失败。每条 problem 要么修复，要么写入 `exceptions` 并降级。
+- 错误定位符即使在其他页找到原文，也返回 `locator_mismatch`，不能算证据通过。
+- `ok` 要求可编辑 PPTX、真实 PDF/PNG、非空证据映射、Office 页数核验通过且无关键异常；否则 `partial`。
+- 声称存在的文件必须真实、非空且路径相对 `result.json` 可解析。
+
+## 10. 时间与请求预算
+
+硬约束：64 次模型请求、900 秒、单次回答 ≤16384 tokens。
+
+- 读契约、初始化与建索引 ≤5%。
+- 主线和 deck spec ≤55%；提图只针对入选页面。
+- 第一版完整 `result.json` ≤70%（约 10 分钟），允许诚实 `partial`。
+- 剩余时间修证据、页数、模板与渲染问题；每次更新由 `run_case.py` 原子写回并备份。
+- 只有当一次调用能把未知/失败字段变成有证据的值时才继续，否则记录限制并交付。
 
 ## 11. 异常与降级
 
 | 情况 | 处置 |
 |-|-|
-| 扫描件/无文字层 | 记 `no_text_layer`，报告可读/不可读页，可用 OCR 工具补，但不得用模型记忆补正文 |
-| 加密/权限受限 | 记 `encrypted`，试 `qpdf --decrypt` 后再解析，失败报 `unable` |
-| 图片型表格 | `pdf_text.py` 取不到就标 `image_table`，不手造行列 |
-| 乱码/私有编码 | 标 `garbled_font`，给页码与原始片段，不猜字 |
-| 页眉页脚混入 | 工具标 `furniture` 并排除，抽查 3 页确认 |
-| 缺 python-pptx/soffice | 用 `ooxml.py` / `render.py preview` 兜底，并在 `exceptions` 写明路径 |
-| 材料与标签不符 | 以文件内容为准，`limitations` 写差异 |
+| 扫描件/无文字层 | 记 `no_text_layer`，报告可读页；可用 OCR，但不凭记忆补正文 |
+| 加密/权限受限 | 记 `encrypted`，可试 `qpdf --decrypt`，失败报 `unable` |
+| 图片型表格 | 标 `image_table`，不手造数据 |
+| 乱码/私有编码 | 标 `garbled_font`，给页码和原始片段，不猜字 |
+| 缺 `python-pptx` | 无模板时用 OOXML 回退；有模板/起始 deck 时保留部分产物并 `partial` |
+| 缺 `soffice` | 可给 spec 诊断 PDF/PNG，但 `office_verified=false` 且 `partial` |
+| 模板示例页/固定页数冲突 | 清示例页或按 `op/target` 编辑后重算页数，不盲目追加 |
+| 材料与标签不符 | 以实际文件内容为准，记录差异 |
 
-## 12. 增益记录（可测量，不自夸）
+## 12. 可选增益记录
 
-评分要求「增益可验证」。当同一案例能拿到**无本 Skill 的基线产出**时，用 `gain_report.py` 量化对比：
+只有同案例存在可比的无 Skill 基线时才运行 `gain_report.py`；否则只报本 Skill 绝对指标并在 `limitations` 说明对照条件不满足。不得编造基线或正式案例分数。
 
-```bash
-python3 "$SKILL_DIR/scripts/gain_report.py" report --result /app/work/baseline/result.json --blocks /app/work/blocks.json --material /app/work/paper.txt -o /app/work/gain_base.json
-python3 "$SKILL_DIR/scripts/gain_report.py" report --result /app/output/result.json   --blocks /app/work/blocks.json --material /app/work/paper.txt -o /app/work/gain_skill.json
-python3 "$SKILL_DIR/scripts/gain_report.py" compare /app/work/gain_base.json /app/work/gain_skill.json -o /app/output/gain.json
-```
-
-跑不出基线（案例只允许一种条件）时，只报本 Skill 的绝对指标，并在 `limitations` 说明对照条件不满足——**不要编造基线数字**。
-
-## 13. 最小示例（示意，非正式案例结果）
+## 13. 最小示例（合成，不是正式案例结果）
 
 ```bash
-python3 "$SKILL_DIR/scripts/contract.py" stub --out /app/output/result.json
-cat > /app/work/deck.json <<'JSON'
-{"meta":{"title":"示例汇报","language":"zh"},
- "slides":[{"id":"s1","kind":"title","title":"示例标题"},
-           {"id":"s2","kind":"content","title":"示例结论句（合成数据）",
-            "bullets":["要点一（示意）"],"notes":"过渡与强调（示意）",
-            "source":{"locator":"example#s2"}}]}
-JSON
-python3 "$SKILL_DIR/scripts/deck.py" build /app/work/deck.json -o /app/output/deck.pptx
-python3 "$SKILL_DIR/scripts/render.py" office /app/output/deck.pptx -o /app/output/preview --png
+python3 "$SKILL_DIR/scripts/run_case.py" init --case /input/case.json
+python3 "$SKILL_DIR/scripts/deck.py" build /app/work/deck.json \
+  -o /app/output/deck.pptx --check --report /app/work/build.json
+python3 "$SKILL_DIR/scripts/render.py" office /app/output/deck.pptx \
+  -o /app/output/preview --png --pdf > /app/work/render.json
 ```
 
-以上内容均为示例，不含任何正式案例结果。
+示例 deck 至少包含一个标题页和一个带 `notes`、`source.locator`、`source.quote` 的内容页；固定页数写 `meta.slide_count`。
 
-## 14. 交付前自查清单
+## 14. 交付前自查
 
-- [ ] 每页一个结论且与论文贡献一致（非按章节搬运）
-- [ ] 数值/单位/方法名逐字来自论文，图表编号对应原论文
-- [ ] 每页备注含证据定位且不重复页面文字
-- [ ] 可编辑 pptx + 真实渲染 PDF/PNG 都在磁盘上
-- [ ] result.json 契约字段齐全、`contract.py check` problems 为空
-- [ ] 字数未超版面、字体未崩坏、页数未超上限
-- [ ] `case_id` 逐字正确；无凭证/密钥写入任何提交文件
+- [ ] 每页一个结论，主线与论文贡献一致，数值/单位/图表编号准确
+- [ ] 精确页数或上限满足契约；固定时长的逐页 `seconds` 合计合理
+- [ ] 模板示例页已移除；起始 deck 的保留/编辑/插入/删除与 `op/target` 一致
+- [ ] 内容页有非复读讲稿、证据定位与逐字引语；`content_map` 覆盖关键论断
+- [ ] PPTX 可重开，图片/表格/文本可编辑且形状不越界
+- [ ] PDF/PNG 来自当前 PPTX，三者页数一致；诊断预览未被冒充为 Office 验收
+- [ ] `result.json` 字段完整，`case_id` 正确，状态与异常一致，所有引用文件存在
+- [ ] 无凭证、预备答案、缓存或二进制资源写入 Skill 提交包
