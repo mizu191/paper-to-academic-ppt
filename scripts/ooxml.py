@@ -46,7 +46,8 @@ def _choose_font(deck):
     cands += _CJK_CANDIDATES
     try:
         out = subprocess.run(["fc-list", ":lang=zh", "family"],
-                             capture_output=True, text=True, timeout=30).stdout
+                             capture_output=True, text=True, encoding="utf-8",
+                             errors="replace", timeout=30).stdout
         available = set()
         for line in out.splitlines():
             for fam in line.split(","):

@@ -66,7 +66,8 @@ def _pdftotext_pages(path, pages):
             try:
                 r = subprocess.run(
                     ["pdftotext", "-f", str(p), "-l", str(p), "-layout", path, "-"],
-                    capture_output=True, text=True, timeout=120)
+                    capture_output=True, text=True, encoding="utf-8", errors="replace",
+                    timeout=120)
                 if r.returncode == 0:
                     out[int(p)] = r.stdout
             except Exception:  # noqa: BLE001
@@ -74,7 +75,8 @@ def _pdftotext_pages(path, pages):
     else:
         try:
             r = subprocess.run(["pdftotext", "-layout", path, "-"],
-                               capture_output=True, text=True, timeout=300)
+                               capture_output=True, text=True, encoding="utf-8",
+                               errors="replace", timeout=300)
             if r.returncode == 0:
                 pages_text = r.stdout.split("\f")
                 for i, t in enumerate(pages_text):
@@ -177,7 +179,8 @@ def list_images(path):
     else:
         try:
             r = subprocess.run(["pdfimages", "-list", path],
-                               capture_output=True, text=True, timeout=120)
+                               capture_output=True, text=True, encoding="utf-8",
+                               errors="replace", timeout=120)
             if r.returncode == 0:
                 for line in r.stdout.splitlines()[2:]:
                     parts = line.split()
@@ -186,6 +189,101 @@ def list_images(path):
         except Exception:  # noqa: BLE001
             pass
     return images
+
+
+def find_figure_captions(path, pages=None):
+    """定位图/表注：返回 [{page, bbox, text, kind}]，kind 为 figure/table。"""
+    import re
+    caps = []
+    if not has_pymupdf():
+        return caps
+    import fitz
+    doc = fitz.open(path)
+    fig_re = re.compile(r"^\s*(图\s*\d+|Fig(?:ure)?\.?\s*\d+)\b", re.I)
+    tab_re = re.compile(r"^\s*(表\s*\d+|Table\.?\s*\d+)\b", re.I)
+    page_iter = [int(p) - 1 for p in pages] if pages else range(len(doc))
+    for pno in page_iter:
+        if pno < 0 or pno >= len(doc):
+            continue
+        page = doc.load_page(pno)
+        for x0, y0, x1, y1, text, bno, btype in page.get_text("blocks"):
+            t = (text or "").strip()
+            if len(t) > 200:
+                continue
+            if fig_re.match(t):
+                kind = "figure"
+            elif tab_re.match(t):
+                kind = "table"
+            else:
+                continue
+            caps.append({"page": pno + 1, "bbox": [round(float(x0), 1), round(float(y0), 1),
+                                                   round(float(x1), 1), round(float(y1), 1)],
+                         "text": t[:200], "kind": kind})
+    doc.close()
+    return caps
+
+
+def extract_figures(path, outdir, dpi=200, pages=None, max_dim=3000):
+    """提取图表素材：内嵌位图 + 整页渲染 + 图注定位。
+
+    返回 {"embedded": [...], "pages": [...], "captions": [...], "outdir": outdir}。
+    """
+    os.makedirs(outdir, exist_ok=True)
+    embedded, rendered = [], []
+    if has_pymupdf():
+        import fitz
+        doc = fitz.open(path)
+        page_iter = [int(p) - 1 for p in pages] if pages else range(len(doc))
+        for pno in page_iter:
+            if pno < 0 or pno >= len(doc):
+                continue
+            page = doc.load_page(pno)
+            # 1) 内嵌位图
+            for img in page.get_images(full=True):
+                xref = img[0]
+                try:
+                    pix = fitz.Pixmap(doc, xref)
+                    if pix.n > 4:
+                        pix = fitz.Pixmap(fitz.csRGB, pix)
+                    fn = os.path.join(outdir, "p%02d_img%03d.png" % (pno + 1, xref))
+                    if max(pix.width, pix.height) > max_dim:
+                        zoom = max_dim / max(pix.width, pix.height)
+                        pix = fitz.Pixmap(pix, int(pix.width * zoom), int(pix.height * zoom))
+                    pix.save(fn)
+                    embedded.append({"page": pno + 1, "xref": xref, "file": fn,
+                                     "width": pix.width, "height": pix.height})
+                    pix = None
+                except Exception:  # noqa: BLE001
+                    pass
+            # 2) 整页渲染（供裁取矢量图/整图）
+            zoom = dpi / 72.0
+            mat = fitz.Matrix(zoom, zoom)
+            pix = page.get_pixmap(matrix=mat, alpha=False)
+            if max(pix.width, pix.height) > max_dim:
+                z2 = max_dim / max(pix.width, pix.height)
+                pix = page.get_pixmap(matrix=fitz.Matrix(zoom * z2, zoom * z2), alpha=False)
+            fn = os.path.join(outdir, "p%02d_page.png" % (pno + 1))
+            pix.save(fn)
+            rendered.append({"page": pno + 1, "file": fn,
+                             "width": pix.width, "height": pix.height, "dpi": round(zoom * 72)})
+        doc.close()
+    else:
+        # 无 pymupdf：pdftoppm 整页渲染，pdfimages 提位图
+        if subprocess.run(["pdftoppm", "-r", str(dpi), "-png", path,
+                           os.path.join(outdir, "page")], capture_output=True).returncode == 0:
+            for f in sorted(os.listdir(outdir)):
+                if f.startswith("page"):
+                    rendered.append({"file": os.path.join(outdir, f)})
+        try:
+            subprocess.run(["pdfimages", "-png", path, os.path.join(outdir, "img")],
+                           capture_output=True, timeout=300)
+            for f in sorted(os.listdir(outdir)):
+                if f.startswith("img") and f.lower().endswith(".png"):
+                    embedded.append({"file": os.path.join(outdir, f)})
+        except Exception:  # noqa: BLE001
+            pass
+    captions = find_figure_captions(path, pages)
+    return {"embedded": embedded, "pages": rendered, "captions": captions, "outdir": outdir}
 
 
 def parse_pages(s):
@@ -217,6 +315,12 @@ def main():
     i.add_argument("pdf")
     i.add_argument("-o", "--out", required=True)
     i.set_defaults(fn=do_images)
+    fg = sub.add_parser("figures")
+    fg.add_argument("pdf")
+    fg.add_argument("-o", "--out", required=True)
+    fg.add_argument("--dpi", type=int, default=200)
+    fg.add_argument("--pages", default=None)
+    fg.set_defaults(fn=do_figures)
     args = ap.parse_args()
     args.fn(args)
 
@@ -248,6 +352,20 @@ def do_images(args):
     with open(args.out, "w", encoding="utf-8") as f:
         json.dump({"images": images}, f, ensure_ascii=False, indent=1)
     print(json.dumps({"images": len(images), "out": args.out}))
+
+
+def do_figures(args):
+    if not os.path.isfile(args.pdf):
+        print(json.dumps({"error": "no such file: %s" % args.pdf}), file=sys.stderr)
+        sys.exit(1)
+    pages = parse_pages(args.pages)
+    result = extract_figures(args.pdf, args.out, dpi=args.dpi, pages=pages)
+    with open(os.path.join(args.out, "figures.json"), "w", encoding="utf-8") as f:
+        json.dump(result, f, ensure_ascii=False, indent=1)
+    print(json.dumps({"embedded": len(result["embedded"]),
+                      "pages": len(result["pages"]),
+                      "captions": len(result["captions"]),
+                      "outdir": args.out}, ensure_ascii=False))
 
 
 if __name__ == "__main__":

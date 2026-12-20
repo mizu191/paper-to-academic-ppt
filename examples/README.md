@@ -13,12 +13,15 @@
 SKILL_DIR=/skills/weekly-skill
 mkdir -p /app/work /app/output
 
-# 1) 读契约（case_id 逐字复制）
-cat /input/case.json
+# 1) 读契约（case_id 逐字复制；字段/枚举/约束以契约为准）
+python3 "$SKILL_DIR/scripts/case.py" read /input/case.json
 
 # 2) 建索引：论文 → 文本块（带 p<页>b<块> 定位符）
 python3 "$SKILL_DIR/scripts/pdf_text.py" extract /input/paper.pdf \
   -o /app/work/blocks.json --text /app/work/paper.txt
+
+# 2b) 提图/提表（内嵌位图 + 整页渲染 + 图注定位）
+python3 "$SKILL_DIR/scripts/pdf_text.py" figures /input/paper.pdf -o /app/work/figures
 
 # 3) 生成 deck spec（agent 依据主线填写）
 cat > /app/work/deck.json <<'JSON'

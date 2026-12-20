@@ -19,11 +19,8 @@ description: >
 SKILL_DIR=${SKILL_DIR:-/skills/weekly-skill}
 [ -d "$SKILL_DIR" ] || SKILL_DIR=$(dirname "$(find / -name SKILL.md -not -path '*/node_modules/*' 2>/dev/null | grep -iE 'weekly|skill' | head -1)")
 ls -la /input/ 2>/dev/null; ls -la /app/work 2>/dev/null
-python3 - <<'PY'
-import json, pathlib
-p = pathlib.Path("/input/case.json")
-print(p.read_text(encoding="utf-8")[:4000] if p.is_file() else "NO /input/case.json")
-PY
+python3 "$SKILL_DIR/scripts/case.py" read /input/case.json
+python3 "$SKILL_DIR/scripts/case.py" list /input/case.json
 ```
 
 要点：
@@ -75,7 +72,10 @@ python3 "$SKILL_DIR/scripts/pdf_text.py" extract <论文文件> -o /app/work/blo
 
 ## 4. 图表引用与证据保留（防张冠李戴）
 
-- 图/表**直接从论文 PDF 提取**（`pdf_text.py images` 列图片；用 PDF 裁剪/截图工具取原图），**不重画数值**；保留原编号、图注、坐标轴、单位、色标、统计量。
+- 图/表**直接从论文 PDF 提取**，**不重画数值**：
+  - `pdf_text.py figures <pdf> -o /app/work/figures` 提取内嵌位图、整页渲染 PNG（供裁取矢量图）、并定位图/表注（`figures.json` 里的 `captions`，含页码与 bbox）。
+  - 优先取原图；原图为矢量或无独立位图时，用整页渲染按图注 bbox 裁切。
+  - 保留原编号、图注、坐标轴、单位、色标、统计量；`content_map` 里写清 `Fig.X / Table.Y / p<页>b<块>`。
 - 示意图（schematic）与实验数据（data）分开标注；**示意图不得当实验数据展示**，他人结果不得当本文结果。
 - 每条结果页 `source` 写清：图/表编号 + 页码/定位符 + 被引用原句；正文里引用 `Fig. X` 前先确认 X 真的存在。
 - 数值与单位在搬运中**逐字**核对：单位缺失就不补，样本量没写就不写，缺失记 `not_reported`。

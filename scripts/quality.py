@@ -26,6 +26,25 @@ def count_words(s):
     return zh + en
 
 
+def estimate_overflow(title, bullets, title_pt=28, body_pt=18,
+                      box_w_in=12.3, title_h_in=1.0, body_h_in=3.5):
+    """按字号与文本框尺寸估算是否溢出。
+
+    返回 (title_chars, body_chars, title_limit, body_limit, overflow)。
+    每字宽≈字号 pt，行高≈1.4×字号。
+    """
+    def limit(w_in, h_in, pt):
+        chars_per_line = max(1, int(w_in * 72 / pt))
+        lines = max(1, int(h_in * 72 / (pt * 1.4)))
+        return chars_per_line * lines
+    tc = count_words(title)
+    bc = sum(count_words(b) for b in bullets)
+    tl = limit(box_w_in, title_h_in, title_pt)
+    bl = limit(box_w_in, body_h_in, body_pt)
+    overflow = tc > tl or bc > bl
+    return tc, bc, tl, bl, overflow
+
+
 def check(deck, paper_text, max_pages=None):
     slides = deck.get("slides", []) if isinstance(deck, dict) else deck
     checks = []
@@ -39,30 +58,38 @@ def check(deck, paper_text, max_pages=None):
     if max_pages and n > max_pages:
         problems.append("页数 %d 超上限 %d" % (n, max_pages))
 
-    # 每页标题 + 字数
+    # 每页标题 + 字数 + 溢出估算
     per_slide_words = []
+    overflow_slides = []
     for i, s in enumerate(slides):
         title = s.get("title", "")
         bullets = s.get("bullets", []) or []
-        body = " ".join(bullets)
-        tw = count_words(title)
-        bw = count_words(body)
-        per_slide_words.append({"slide": i + 1, "title_chars": tw, "body_chars": bw,
-                                "total": tw + bw, "bullets": len(bullets)})
+        tc, bc, tl, bl, ovf = estimate_overflow(title, bullets)
+        per_slide_words.append({"slide": i + 1, "title_chars": tc, "body_chars": bc,
+                                "title_limit": tl, "body_limit": bl,
+                                "bullets": len(bullets), "overflow": ovf})
+        if ovf:
+            overflow_slides.append(i + 1)
     checks.append({"check": "per_slide_char_count", "value": per_slide_words,
-                   "pass": all(x["total"] <= 300 for x in per_slide_words)})
+                   "overflow_slides": overflow_slides,
+                   "pass": not overflow_slides})
 
-    # 标题是结论句（以句号/问号结尾，或长度足够，非纯名词短语）
+    # 标题是结论句（以标点结尾，或含结论性动词/系词；纯名词短语判为非主张）
+    claim_hints = ["表明", "显示", "发现", "提出", "实现", "达到", "提升", "降低", "优于",
+                   "证实", "验证", "支持", "揭示", "是", "为", "可", "能", "导致", "促进",
+                   "抑制", "减少", "增加", "贡献", "证明", "提高", "改善", "显著", "有效", "相比"]
     non_sentence = []
     for i, s in enumerate(slides):
         t = (s.get("title") or "").strip()
         if s.get("kind") in ("title", "section", "thankyou"):
             continue
-        if not (t.endswith((".", "。", "？", "?", "！", "!")) or count_words(t) >= 6):
+        is_claim = t.endswith((".", "。", "？", "?", "！", "!", "：", ":")) or \
+                   any(h in t for h in claim_hints)
+        if not is_claim:
             non_sentence.append(i + 1)
     checks.append({"check": "title_is_claim", "value": non_sentence,
                    "pass": len(non_sentence) == 0,
-                   "note": "标题应以完整结论句结尾"})
+                   "note": "标题应以完整结论句结尾或含结论性动词"})
 
     # 图表编号引用是否在论文文本中找得到
     fig_refs, missing = set(), []

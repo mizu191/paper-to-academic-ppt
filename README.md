@@ -11,13 +11,14 @@
 ├── README.md                # 本文件
 ├── GITHUB_URL.txt           # GitHub 公开链接
 ├── scripts/                 # 纯标准库 Python 脚本（Python 3.10+）
+│   ├── case.py              # 案例契约读取（case_id/output_contract/材料/模板/约束 + stub）
 │   ├── contract.py          # result.json 契约校验（check / stub）
-│   ├── pdf_text.py          # PDF → 文本块(带 p<页>b<块>) + 图片清单
+│   ├── pdf_text.py          # PDF → 文本块(带 p<页>b<块>) + 图片清单 + 图表提取(figures)
 │   ├── deck.py              # deck.json → 可编辑 .pptx（python-pptx 优先，ooxml 兜底）
-│   ├── ooxml.py             # 无依赖 PPTX 生成器（zipfile + XML）
+│   ├── ooxml.py             # 无依赖 PPTX 生成器（zipfile + XML，CJK 字体自动探测）
 │   ├── render.py            # soffice→PDF→PNG；或 deck.json→SVG 兜底
 │   ├── evidence.py          # 引语逐字核验
-│   ├── quality.py           # deck 级合规实测（页数/字数/图号对应/标题结论句）
+│   ├── quality.py           # deck 级合规实测（页数/字数/图号对应/标题结论句/溢出估算）
 │   └── gain_report.py       # 增益量化（契约缺项/定位符覆盖/引语命中/诚实标注/编造风险）
 ├── templates/
 │   ├── deck_spec.schema.json  # 页级大纲 schema
@@ -38,12 +39,15 @@
 
 ```bash
 SKILL_DIR=/skills/weekly-skill
+python3 "$SKILL_DIR/scripts/case.py" read /input/case.json          # 读契约（case_id/字段/约束）
 python3 "$SKILL_DIR/scripts/pdf_text.py" extract /input/paper.pdf -o /app/work/blocks.json --text /app/work/paper.txt
+python3 "$SKILL_DIR/scripts/pdf_text.py" figures /input/paper.pdf -o /app/work/figures   # 提图/提表
 # （agent 写 /app/work/deck.json）
 python3 "$SKILL_DIR/scripts/deck.py" build /app/work/deck.json -o /app/output/deck.pptx --notes --check
 python3 "$SKILL_DIR/scripts/render.py" office /app/output/deck.pptx -o /app/output/preview --png --pdf
 # （agent 写 /app/output/result.json）
 python3 "$SKILL_DIR/scripts/contract.py" check /app/output/result.json --normalize
+python3 "$SKILL_DIR/scripts/quality.py" check /app/work/deck.json /app/work/paper.txt
 ```
 
 ## 适用与限制

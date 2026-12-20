@@ -29,7 +29,8 @@ def office(pptx, outdir, want_png=True, want_pdf=True, dpi=150):
     try:
         r = subprocess.run([soffice, "--headless", "--convert-to", "pdf",
                             "--outdir", outdir, pptx],
-                           capture_output=True, text=True, timeout=300)
+                           capture_output=True, text=True, encoding="utf-8",
+                           errors="replace", timeout=300)
     except Exception as e:  # noqa: BLE001
         report["problems"].append("soffice 失败: %s" % e)
         return report
@@ -59,13 +60,15 @@ def _pdf_to_png(pdf, outdir, dpi):
     if _which("pdftoppm"):
         prefix = os.path.join(outdir, base)
         subprocess.run(["pdftoppm", "-r", str(dpi), "-png", pdf, prefix],
-                       capture_output=True, text=True, timeout=300)
+                       capture_output=True, text=True, encoding="utf-8",
+                       errors="replace", timeout=300)
         pngs = [os.path.join(outdir, f) for f in os.listdir(outdir)
                 if f.startswith(base) and f.lower().endswith(".png")]
     elif _which("mutool"):
         subprocess.run(["mutool", "draw", "-r", str(dpi), "-o",
                         os.path.join(outdir, base + "-%d.png"), pdf],
-                       capture_output=True, text=True, timeout=300)
+                       capture_output=True, text=True, encoding="utf-8",
+                       errors="replace", timeout=300)
         pngs = [os.path.join(outdir, f) for f in os.listdir(outdir)
                 if f.lower().endswith(".png")]
     return sorted(pngs)
@@ -122,7 +125,8 @@ def preview(deck_path, outdir, want_png=True, dpi=150):
             for svg in report["files"]:
                 png = svg[:-4] + ".png"
                 subprocess.run([rsvg, "-w", "1280", "-h", "720", "-o", png, svg],
-                               capture_output=True, text=True, timeout=120)
+                               capture_output=True, text=True, encoding="utf-8",
+                               errors="replace", timeout=120)
                 if os.path.isfile(png):
                     report["files"].append(png)
         else:
