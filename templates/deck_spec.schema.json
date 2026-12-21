@@ -11,6 +11,8 @@
         "duration_min": { "type": "number" },
         "slide_count": { "type": "integer", "minimum": 1, "description": "案例要求的精确页数" },
         "max_pages": { "type": "integer", "minimum": 1, "description": "仅在案例给上限而非精确页数时使用" },
+        "planned_slide_count": { "type": "integer", "minimum": 1, "description": "prepare 生成的计划页数，不冒充案例精确约束" },
+        "planning_basis": { "type": "string" },
         "language": { "type": "string", "enum": ["zh", "en"] },
         "source_paper": { "type": "string" },
         "template": { "type": "string", "description": "只提供 master/layout/theme 的模板；示例页会移除" },
@@ -27,6 +29,7 @@
         "required": ["id", "kind", "title"],
         "properties": {
           "id": { "type": "string" },
+          "role": { "type": "string", "description": "title/problem/method/results/discussion/limitations/conclusion/overview 等论证角色" },
           "op": { "type": "string", "enum": ["keep", "edit", "replace", "insert", "new", "delete"], "description": "起始 deck 默认 edit；纯模板/新建默认 new" },
           "target": { "type": "integer", "minimum": 1, "description": "起始 deck 的1基页码" },
           "after": { "type": "integer", "minimum": 0, "description": "insert 时插到该页之后" },
@@ -52,6 +55,14 @@
           },
           "notes": { "type": "string", "description": "口语讲稿：过渡、强调、条件/限制与被追问补充；不复读 bullets" },
           "uncertainty": { "type": "string", "description": "本页结论的不确定性或证据冲突" },
+          "derivation": {
+            "type": "object",
+            "required": ["expression"],
+            "properties": {
+              "expression": { "type": "string", "description": "仅含 +-*/、括号和已有证据数值的安全算式" },
+              "unit": { "type": "string" }
+            }
+          },
           "source": { "$ref": "#/definitions/source" },
           "claims": {
             "type": "array",
@@ -78,7 +89,11 @@
         "path": { "type": "string" },
         "caption": { "type": "string", "description": "保留原编号、图注与单位" },
         "kind": { "type": "string", "enum": ["data", "schematic", "table"] },
+        "asset_id": { "type": "string" },
+        "locator": { "type": "string" },
         "source_page": { "type": "integer" },
+        "needs_review": { "type": "boolean", "description": "资产候选需人工确认；交付前必须复核并设为 false" },
+        "crop_box": { "type": "array", "items": { "type": "number" } },
         "bbox": { "type": "array", "items": { "type": "number" }, "description": "从整页渲染裁图时记录 [x0,y0,x1,y1]" }
       }
     },
@@ -87,6 +102,7 @@
       "properties": {
         "locator": { "type": "string", "description": "p<页>b<块> / Fig.X / Table.Y / 章节" },
         "quote": { "type": "string", "description": "逐字原文，不由记忆补写" },
+        "transcription": { "type": "string", "description": "仅当数值存在于图内而非文本层时，逐字转录相关坐标/标签/数值" },
         "page": { "type": "integer" }
       }
     }

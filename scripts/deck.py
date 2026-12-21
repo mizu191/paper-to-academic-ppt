@@ -23,6 +23,8 @@ import zipfile
 from xml.etree import ElementTree as ET
 
 HERE = os.path.dirname(os.path.abspath(__file__))
+sys.path.insert(0, HERE)
+import layout as layout_planner
 OPTIONAL_KINDS = {"title", "section", "thankyou"}
 FOOTER_TYPES = {"DATE", "FOOTER", "SLIDE_NUMBER"}
 
@@ -203,14 +205,22 @@ def _fill_title(slide, spec, prs, inherit, font, report):
     report["warnings"].append("%s: layout 无标题占位符，已添加文本框" % spec.get("id", "?"))
 
 
-def _fill_subtitle(slide, spec, inherit, font):
+def _fill_subtitle(slide, spec, prs, inherit, font, report):
     if "subtitle" not in spec:
         return
     shape = next((s for s in slide.shapes if s.is_placeholder and _ph_type(s) == "SUBTITLE"), None)
-    if shape is None:
-        return
+    created = shape is None
+    if created:
+        title = slide.shapes.title
+        if title is not None:
+            box = (title.left, title.top + title.height, title.width, int(prs.slide_height * 0.10))
+        else:
+            box = _default_regions(prs)[0]
+        shape = slide.shapes.add_textbox(*box)
+        shape.name = "Subtitle"
+        report["warnings"].append("%s: layout 无副标题占位符，已添加文本框" % spec.get("id", "?"))
     shape.text = spec.get("subtitle") or ""
-    if not inherit:
+    if created or not inherit:
         _style_text_frame(shape.text_frame, 20, font)
 
 
@@ -347,13 +357,22 @@ def _notes_text(spec):
     if str(spec.get("notes", "")).strip():
         parts.append(str(spec["notes"]).strip())
     source = spec.get("source") if isinstance(spec.get("source"), dict) else {}
+    references = [source] + [x for x in (spec.get("claims") or []) if isinstance(x, dict)]
     evidence = []
-    if source.get("locator"):
-        evidence.append("证据定位：%s" % source["locator"])
-    if source.get("page"):
-        evidence.append("论文页码：%s" % source["page"])
-    if source.get("quote"):
-        evidence.append("原文：%s" % source["quote"])
+    for index, reference in enumerate(references):
+        prefix = "证据" if index == 0 else "论断%d证据" % (index + 1)
+        if reference.get("locator"):
+            evidence.append(prefix + "定位：%s" % reference["locator"])
+        if reference.get("page"):
+            evidence.append(prefix + "页码：%s" % reference["page"])
+        if reference.get("quote"):
+            evidence.append(prefix + "原文：%s" % reference["quote"])
+        if reference.get("transcription"):
+            evidence.append(prefix + "视觉转录：%s" % reference["transcription"])
+    if spec.get("derivation"):
+        derivation = spec["derivation"]
+        if isinstance(derivation, dict) and derivation.get("expression"):
+            evidence.append("派生计算：%s" % derivation["expression"])
     if spec.get("uncertainty"):
         evidence.append("不确定性：%s" % spec["uncertainty"])
     if evidence:
@@ -363,41 +382,38 @@ def _notes_text(spec):
 
 def _populate_slide(slide, spec, prs, inherit, font, report):
     _fill_title(slide, spec, prs, inherit, font, report)
-    _fill_subtitle(slide, spec, inherit, font)
+    _fill_subtitle(slide, spec, prs, inherit, font, report)
     body = _body_shape(slide)
     content = _content_shape(slide)
     _, default_body = _default_regions(prs)
     box = (content.left, content.top, content.width, content.height) if content is not None else default_body
     left, top, width, height = [int(x) for x in box]
     source = spec.get("source") if isinstance(spec.get("source"), dict) else {}
-    source_h = int(prs.slide_height * 0.04) if source.get("locator") else 0
+    locators = list(dict.fromkeys([str(x.get("locator")) for x in
+                                   [source] + [c for c in (spec.get("claims") or []) if isinstance(c, dict)]
+                                   if x.get("locator")]))
+    source_h = int(prs.slide_height * 0.04) if locators else 0
     height -= source_h
     items = _image_items(spec)
-    visual = bool(items or spec.get("table"))
-    bullets = spec.get("bullets")
-    if visual and bullets:
-        gap = int(width * 0.025)
-        text_w = int(width * 0.43)
-        _fill_bullets(slide, spec, body, (left, top, text_w, height), inherit, font)
-        visual_box = (left + text_w + gap, top, width - text_w - gap, height)
-    else:
-        if bullets is not None:
-            _fill_bullets(slide, spec, body, (left, top, width, height), inherit, font)
-        visual_box = (left, top, width, height)
-    if items and spec.get("table"):
-        vx, vy, vw, vh = [int(x) for x in visual_box]
-        split_gap = int(vw * 0.025)
-        image_w = int(vw * 0.45)
-        image_box = (vx, vy, image_w, vh)
-        table_box = (vx + image_w + split_gap, vy, vw - image_w - split_gap, vh)
-    else:
-        image_box = table_box = visual_box
+    aspects = []
+    for item in items:
+        try:
+            iw, ih = _image_size(item.get("path"))
+            if ih:
+                aspects.append(iw / ih)
+        except Exception:  # validation reports the actual missing/invalid image
+            pass
+    plan = layout_planner.plan(spec, (left, top, width, height), aspects)
+    if plan["text_box"] is not None:
+        _fill_bullets(slide, spec, body, plan["text_box"], inherit, font)
     if items:
-        _add_images(slide, spec, items, image_box, font, report)
+        _add_images(slide, spec, items, plan["image_box"], font, report)
     if spec.get("table"):
-        _add_table(slide, spec, spec["table"], table_box, font, inherit, report)
-    if source.get("locator"):
-        label = "来源：%s" % source["locator"]
+        _add_table(slide, spec, spec["table"], plan["table_box"], font, inherit, report)
+    for warning in plan["warnings"]:
+        report["warnings"].append("%s: %s" % (spec.get("id", "?"), warning))
+    if locators:
+        label = "来源：%s" % "；".join(locators[:3])
         if source.get("page"):
             label += "；论文 p.%s" % source["page"]
         _small_text(slide, label, (left, top + height, width, source_h), font)
@@ -410,6 +426,7 @@ def _populate_slide(slide, spec, prs, inherit, font, report):
         report["problems"].append("%s: 内容页缺少讲稿备注" % spec.get("id", "?"))
     report["slides_written"].append({"id": spec.get("id"), "title": spec.get("title"),
                                      "layout": slide.slide_layout.name,
+                                     "arrangement": plan["arrangement"],
                                      "has_source": bool(source.get("locator"))})
 
 
@@ -434,6 +451,57 @@ def _move_last_slide(prs, after):
     prs.slides._sldIdLst.remove(sld_id)
     index = max(0, min(len(prs.slides._sldIdLst), int(after)))
     prs.slides._sldIdLst.insert(index, sld_id)
+
+
+def _final_spec_pages(deck):
+    """Map each spec index to its final 1-based page after start-deck operations."""
+    specs = slides_of(deck)
+    meta = deck.get("meta", {}) if isinstance(deck, dict) else {}
+    start_mode = bool(meta.get("starting_deck")) or any(
+        spec.get("op") in {"keep", "edit", "replace", "insert", "delete"} for spec in specs)
+    if not start_mode:
+        pages, page = {}, 0
+        for index, spec in enumerate(specs):
+            if spec.get("op") == "delete":
+                continue
+            page += 1
+            pages[index] = page
+        return pages
+
+    def integer(value, default):
+        try:
+            return int(value)
+        except (TypeError, ValueError):
+            return default
+
+    original_count = 0
+    for index, spec in enumerate(specs):
+        op = spec.get("op", "edit")
+        if op in {"keep", "edit", "replace", "delete"}:
+            original_count = max(original_count, integer(spec.get("target"), index + 1))
+        elif op in {"insert", "new"}:
+            original_count = max(original_count, integer(spec.get("after"), 0))
+    tokens = [("original", number) for number in range(1, max(0, original_count) + 1)]
+    token_for_spec, inserted_after, deleted = {}, [], set()
+    for index, spec in enumerate(specs):
+        op = spec.get("op", "edit")
+        target = integer(spec.get("target"), index + 1)
+        if op in {"keep", "edit", "replace"}:
+            token_for_spec[index] = ("original", target)
+        elif op in {"insert", "new"}:
+            after = integer(spec.get("after"), max(0, min(target, original_count)))
+            after = max(0, min(after, original_count))
+            position = after + sum(1 for previous in inserted_after if previous <= after)
+            token = ("spec", index)
+            tokens.insert(position, token)
+            token_for_spec[index] = token
+            inserted_after.append(after)
+        elif op == "delete":
+            deleted.add(target)
+    tokens = [token for token in tokens
+              if not (token[0] == "original" and token[1] in deleted)]
+    by_token = {token: page for page, token in enumerate(tokens, 1)}
+    return {index: by_token[token] for index, token in token_for_spec.items() if token in by_token}
 
 
 def _expected_page_count(deck):
@@ -597,6 +665,8 @@ def _validate_deck(deck, report):
             path = item.get("path")
             if not path or not os.path.isfile(path) or os.path.getsize(path) == 0:
                 report["problems"].append("%s: 图片缺失或为空: %s" % (sid, path))
+            if item.get("needs_review") is True:
+                report["problems"].append("%s: 候选图片尚未确认裁剪/图注，复核后将 needs_review=false: %s" % (sid, path))
         table = spec.get("table")
         if isinstance(table, dict):
             headers = table.get("headers", [])
@@ -606,6 +676,8 @@ def _validate_deck(deck, report):
                 if len(row) != len(headers):
                     report["problems"].append("%s: 表格第%d行列数不一致" % (sid, i))
         if spec.get("kind", "content") not in OPTIONAL_KINDS and spec.get("op") not in {"keep", "delete"}:
+            if not (spec.get("bullets") or _image_items(spec) or spec.get("table")):
+                report["warnings"].append("%s: 内容页仅有结论标题；若标题不足以支撑讲解，请补充 bullets/image/table" % sid)
             source = spec.get("source") if isinstance(spec.get("source"), dict) else {}
             if not source.get("locator"):
                 report["problems"].append("%s: 内容页缺 source.locator" % sid)
@@ -692,11 +764,16 @@ def check(out_path, deck=None):
                     problems.append("重开后页数 %d != %d" % (len(prs.slides), int(exact)))
                 if maximum is not None and len(prs.slides) > int(maximum):
                     problems.append("重开后页数超上限")
-                specs = [s for s in slides_of(deck) if s.get("op") != "delete"]
+                specs = slides_of(deck)
+                final_pages = _final_spec_pages(deck)
                 for i, spec in enumerate(specs):
-                    if i >= len(prs.slides):
-                        break
-                    slide = prs.slides[i]
+                    if spec.get("op") == "delete":
+                        continue
+                    page = final_pages.get(i)
+                    if page is None or page > len(prs.slides):
+                        problems.append("deck spec %s 无法映射到重开后的页面" % spec.get("id", i + 1))
+                        continue
+                    slide = prs.slides[page - 1]
                     if spec.get("op") == "keep":
                         continue
                     title_shape = slide.shapes.title
@@ -705,20 +782,20 @@ def check(out_path, deck=None):
                                             if s.name in {"Title", "Title 1"} and getattr(s, "has_text_frame", False)), None)
                     title = title_shape.text.strip() if title_shape is not None else ""
                     if spec.get("title") and title != str(spec["title"]).strip():
-                        problems.append("slide %d 标题与 deck spec 不一致" % (i + 1))
+                        problems.append("slide %d 标题与 deck spec 不一致" % page)
                     expected_images = len(_image_items(spec))
                     actual_images = sum(1 for s in slide.shapes if s.shape_type == 13)
                     if actual_images < expected_images:
-                        problems.append("slide %d 图片 %d < 预期 %d" % (i + 1, actual_images, expected_images))
+                        problems.append("slide %d 图片 %d < 预期 %d" % (page, actual_images, expected_images))
                     if spec.get("table") and not any(getattr(s, "has_table", False) for s in slide.shapes):
-                        problems.append("slide %d 缺少原生表格" % (i + 1))
+                        problems.append("slide %d 缺少原生表格" % page)
                     if spec.get("kind", "content") not in OPTIONAL_KINDS:
                         text = slide.notes_slide.notes_text_frame.text.strip() if slide.has_notes_slide else ""
                         if not text:
-                            problems.append("slide %d 无有效讲稿备注" % (i + 1))
+                            problems.append("slide %d 无有效讲稿备注" % page)
                         source = spec.get("source") if isinstance(spec.get("source"), dict) else {}
                         if source.get("locator") and source["locator"] not in text:
-                            problems.append("slide %d 备注缺证据定位符" % (i + 1))
+                            problems.append("slide %d 备注缺证据定位符" % page)
             for i, slide in enumerate(prs.slides):
                 for shape in slide.shapes:
                     relevant = getattr(shape, "has_text_frame", False) or getattr(shape, "has_table", False) or shape.shape_type == 13
@@ -734,11 +811,12 @@ def check(out_path, deck=None):
 
 def evidence(deck):
     content_map, quotes = [], []
+    final_pages = _final_spec_pages(deck)
     for i, spec in enumerate(slides_of(deck)):
         if spec.get("op") == "delete":
             continue
         source = spec.get("source") if isinstance(spec.get("source"), dict) else {}
-        page = spec.get("target", i + 1)
+        page = final_pages.get(i, i + 1)
         claims = spec.get("claims") if isinstance(spec.get("claims"), list) else None
         if not claims:
             claims = [{"text": spec.get("title", ""), "locator": source.get("locator"),
@@ -759,6 +837,26 @@ def evidence(deck):
             if spec.get("uncertainty"):
                 item["uncertainty"] = spec["uncertainty"]
             content_map.append(item)
+        for asset in _image_items(spec):
+            mapped = {"slide": spec.get("id", "s%d" % (i + 1)), "page": page,
+                      "element": "image", "claim": asset.get("caption") or spec.get("title", ""),
+                      "asset_path": asset.get("path"), "kind": asset.get("kind"),
+                      "needs_review": bool(asset.get("needs_review", False))}
+            locator = asset.get("locator") or source.get("locator")
+            if locator:
+                mapped["locator"] = locator
+            if asset.get("source_page") or source.get("page"):
+                mapped["source_page"] = asset.get("source_page") or source.get("page")
+            if asset.get("crop_box") or asset.get("bbox"):
+                mapped["crop_box"] = asset.get("crop_box") or asset.get("bbox")
+            content_map.append(mapped)
+        if isinstance(spec.get("table"), dict):
+            mapped = {"slide": spec.get("id", "s%d" % (i + 1)), "page": page,
+                      "element": "native_table", "claim": spec.get("title", ""),
+                      "rows": len(spec["table"].get("rows", []) or [])}
+            if source.get("locator"):
+                mapped["locator"] = source["locator"]
+            content_map.append(mapped)
     return content_map, quotes
 
 

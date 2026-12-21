@@ -155,6 +155,7 @@ def do_finalize(args):
     result["export_artifact"] = {
         "path": pdf, "previews": pngs, "files": files,
         "engine": render.get("engine"), "dpi": render.get("dpi"),
+        "renderer_version": render.get("renderer_version") or render.get("soffice_version"),
         "pptx_pages": render.get("pptx_pages"), "pdf_pages": render.get("pdf_pages"),
         "png_pages": render.get("png_pages"), "fonts": render.get("fonts", []),
         "office_verified": bool(render.get("office_verified")),
@@ -194,6 +195,9 @@ def do_finalize(args):
                                                 quality.get("warnings", [])))
     result["metadata"] = {"generated_at": _now(), "python": platform.python_version(),
                           "build_engine": build.get("engine"), "render_engine": render.get("engine"),
+                           "renderer_version": render.get("renderer_version") or render.get("soffice_version"),
+                           "deck_sha256": _sha256(args.deck) if os.path.isfile(args.deck) else None,
+                           "pptx_sha256": _sha256(args.pptx) if pptx_ok else None,
                           "template_applied": bool(build.get("template_applied") or build.get("starting_deck_applied"))}
     required, enum, _ = contract.load_contract(args.case, None)
     success = not result["exceptions"] and pptx_ok and bool(render.get("office_verified"))

@@ -194,7 +194,12 @@ def check_result(result, required, status_enum, base_dir=None, expected_case_id=
         paths = _collect_paths(v)
         artifact_paths[field] = paths
         if not paths:
-            problems.append("%s 未给出可核验文件路径" % field)
+            if field == "export_artifact" and norm != "ok":
+                notes.append("export_artifact 暂无文件；partial/input_error 必须在 exceptions 说明渲染限制")
+                if not result.get("exceptions"):
+                    problems.append("非 ok 结果缺少导出件且未记录 exceptions")
+            else:
+                problems.append("%s 未给出可核验文件路径" % field)
         for p in paths:
             resolved = p if os.path.isabs(p) else os.path.join(base_dir, p)
             if not os.path.isfile(resolved) or os.path.getsize(resolved) == 0:

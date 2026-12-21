@@ -23,9 +23,9 @@ import zipfile
 from pathlib import Path
 
 
-def _run(args, timeout=300):
+def _run(args, timeout=300, env=None):
     return subprocess.run(args, capture_output=True, text=True, encoding="utf-8",
-                          errors="replace", timeout=timeout)
+                          errors="replace", timeout=timeout, env=env)
 
 
 def _which(cmd):
@@ -83,6 +83,50 @@ def _fonts(pdf):
         return []
 
 
+def _powerpoint_convert(pptx, outdir):
+    """Render through an installed Windows PowerPoint without path interpolation."""
+    if os.name != "nt":
+        return None, {}, "PowerPoint COM is only available on Windows"
+    shell = _which("pwsh") or _which("powershell")
+    if not shell:
+        return None, {}, "PowerShell is unavailable for PowerPoint COM"
+    output = os.path.join(outdir, os.path.splitext(os.path.basename(pptx))[0] + ".pdf")
+    script = r'''
+$ErrorActionPreference = 'Stop'
+$app = $null
+$pres = $null
+try {
+  $app = New-Object -ComObject PowerPoint.Application
+  $app.DisplayAlerts = 1
+  $pres = $app.Presentations.Open($env:PPT_RENDER_INPUT, $true, $true, $false)
+  $pres.SaveAs($env:PPT_RENDER_OUTPUT, 32)
+  Write-Output ("version=" + $app.Version)
+  $pres.Close()
+  $pres = $null
+  $app.Quit()
+  $app = $null
+} finally {
+  if ($pres) { $pres.Close() }
+  if ($app) { $app.Quit() }
+}
+'''
+    env = dict(os.environ, PPT_RENDER_INPUT=pptx, PPT_RENDER_OUTPUT=output)
+    try:
+        result = _run([shell, "-NoProfile", "-NonInteractive", "-Command", script], timeout=300, env=env)
+    except Exception as exc:  # noqa: BLE001
+        return None, {}, "PowerPoint COM invocation failed: %s" % exc
+    meta = {"engine": "powerpoint-com", "renderer_returncode": result.returncode,
+            "command": ["powerpoint-com", pptx]}
+    first = (result.stdout or "").strip().splitlines()
+    if first and first[0].startswith("version="):
+        meta["renderer_version"] = first[0].split("=", 1)[1]
+    if result.returncode != 0:
+        return None, meta, "PowerPoint COM returned nonzero: %s" % (result.stderr or result.stdout)[:500]
+    if not os.path.isfile(output) or os.path.getsize(output) == 0:
+        return None, meta, "PowerPoint COM did not produce the expected PDF"
+    return output, meta, None
+
+
 def office(pptx, outdir, want_png=True, want_pdf=True, dpi=150):
     os.makedirs(outdir, exist_ok=True)
     pptx = os.path.abspath(pptx)
@@ -100,29 +144,35 @@ def office(pptx, outdir, want_png=True, want_pdf=True, dpi=150):
         report["problems"].append("PPTX 无法读取: %s" % e)
         return report
     soffice = _which("soffice") or _which("libreoffice")
-    if not soffice:
-        report["problems"].append("no soffice/libreoffice；未进行 Office 渲染")
-        return report
-    report["soffice_version"] = _version([soffice, "--version"])
+    if soffice:
+        report["soffice_version"] = _version([soffice, "--version"])
 
     with tempfile.TemporaryDirectory(prefix=".render-", dir=outdir) as tmp:
-        profile = Path(tmp) / "profile"
-        cmd = [soffice, "--headless", "-env:UserInstallation=" + profile.as_uri(),
-               "--convert-to", "pdf", "--outdir", tmp, pptx]
-        report["command"] = cmd
-        try:
-            r = _run(cmd, timeout=300)
-        except Exception as e:  # noqa: BLE001
-            report["problems"].append("soffice 调用失败: %s" % e)
-            return report
-        report["soffice_returncode"] = r.returncode
-        if r.returncode != 0:
-            report["problems"].append("soffice 返回非零: %s" % (r.stderr or r.stdout)[:400])
-            return report
-        produced = os.path.join(tmp, base + ".pdf")
-        if not os.path.isfile(produced) or os.path.getsize(produced) == 0:
-            report["problems"].append("本次 soffice 未产出预期 PDF")
-            return report
+        produced = None
+        if soffice:
+            profile = Path(tmp) / "profile"
+            cmd = [soffice, "--headless", "-env:UserInstallation=" + profile.as_uri(),
+                   "--convert-to", "pdf", "--outdir", tmp, pptx]
+            report["command"] = cmd
+            try:
+                r = _run(cmd, timeout=300)
+            except Exception as e:  # noqa: BLE001
+                report["problems"].append("soffice 调用失败: %s" % e)
+                return report
+            report["renderer_returncode"] = r.returncode
+            if r.returncode != 0:
+                report["problems"].append("soffice 返回非零: %s" % (r.stderr or r.stdout)[:400])
+                return report
+            produced = os.path.join(tmp, base + ".pdf")
+            if not os.path.isfile(produced) or os.path.getsize(produced) == 0:
+                report["problems"].append("本次 soffice 未产出预期 PDF")
+                return report
+        else:
+            produced, metadata, error = _powerpoint_convert(pptx, tmp)
+            report.update(metadata)
+            if error:
+                report["problems"].append("no soffice/libreoffice；PowerPoint 备选渲染也未成功：%s" % error)
+                return report
         pdf = os.path.join(outdir, base + ".pdf")
         shutil.copyfile(produced, pdf)
         report["pdf"] = pdf
@@ -130,7 +180,7 @@ def office(pptx, outdir, want_png=True, want_pdf=True, dpi=150):
         report["pdf_pages"] = _pdf_pages(pdf)
         report["fonts"] = _fonts(pdf)
         if report["pdf_pages"] is None:
-            report["warnings"].append("无法读取 PDF 页数")
+            report["problems"].append("无法读取 PDF 页数，不能完成 PPTX/PDF 页数核验")
         elif report["pdf_pages"] != report["pptx_pages"]:
             report["problems"].append("PDF 页数 %s != PPTX 页数 %s" %
                                       (report["pdf_pages"], report["pptx_pages"]))

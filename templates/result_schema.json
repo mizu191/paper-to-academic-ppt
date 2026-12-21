@@ -27,6 +27,7 @@
         "files": { "type": "array", "items": { "type": "string" } },
         "dpi": { "type": "integer" },
         "engine": { "type": "string" },
+        "renderer_version": { "type": "string" },
         "pptx_pages": { "type": "integer" },
         "pdf_pages": { "type": "integer" },
         "png_pages": { "type": "integer" },
@@ -42,7 +43,13 @@
         "type": "object",
         "properties": {
           "slide": { "type": "string" },
+          "page": { "type": "integer" },
+          "element": { "type": "string", "description": "缺省为论断；也可为 image/native_table" },
           "claim": { "type": "string" },
+          "asset_path": { "type": "string" },
+          "source_page": { "type": "integer" },
+          "crop_box": { "type": "array", "items": { "type": "number" } },
+          "needs_review": { "type": "boolean" },
           "locator": { "type": "string", "description": "p<页>b<块> / Fig.X / Table.Y / 章节" },
           "quote": { "type": "string" }
         }
