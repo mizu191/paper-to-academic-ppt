@@ -11,8 +11,10 @@ python3 "$SKILL_DIR/scripts/pipeline.py" prepare \
   --case /input/case.json --input-dir /input \
   --workdir /app/work --outdir /app/output
 
-# Agent 阅读 AUTHORING.md、manifest.json、evidence_candidates.json，
-# 回到 blocks.json/paper.txt 核对上下文后，编写 /app/work/deck.json。
+# 逐字有据的自动草稿：每页都有原文标题/要点、可核验引语与角色讲稿
+python3 "$SKILL_DIR/scripts/pipeline.py" draft --workdir /app/work
+
+# Agent 以作者身份审阅并改写 /app/work/deck.json，删除 meta.draft
 
 python3 "$SKILL_DIR/scripts/pipeline.py" finish \
   --case /input/case.json --workdir /app/work --outdir /app/output \
@@ -30,7 +32,8 @@ python3 "$SKILL_DIR/scripts/pipeline.py" finish \
 
 ## 关键机制
 
-- **约束脚手架**：精确页数、上限、时长、听众和语言进入 `manifest.json`；按论证角色生成页序与逐页秒数。精确页数优先于上限。
+- **约束脚手架与有据草稿**：精确页数、上限、时长、听众和语言进入 `manifest.json`；按论证角色生成页序与逐页秒数。`draft` 用逐字原文填满每一页并自动挂接精确裁剪的论文图，保证存在能通过全部审计的底线，Agent 在其上改写。精确页数优先于上限，区间约束按上界/下界处理。
+- **抽取引擎回退**：首选 PDF 引擎返回空文本时自动尝试 pdftotext/pdfplumber/pypdf，避免因单个引擎失败而误报无文字层。
 - **页级科学审计**：检查占位符、空内容、非复读备注、来源和逐字引语；区分文本支持、视觉转录 `source.transcription` 与安全 AST 派生计算 `derivation.expression`，不执行 `eval`。
 - **选择性资产提取**：只处理图注/表注所在页，限制页数；PyMuPDF 尝试保守裁剪，pdftoppm 提供整页候选。未确认资产保持 `needs_review=true`，不能直接进入成品。
 - **内容感知布局**：`layout.py` 根据图片纵横比、数量、表格行数和文字密度选择上下/左右/网格布局；模板标题样式和母版装饰不被硬编码覆盖。

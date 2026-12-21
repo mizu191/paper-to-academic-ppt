@@ -136,23 +136,40 @@ def extract_pypdf(path, pages):
 
 
 def extract(path, pages):
+    """Try backends in priority order; an empty or failing engine falls through.
+
+    A scanner-like or unusual PDF can make the first engine return zero blocks
+    even though another backend reads it, so emptiness is treated like failure.
+    """
+    attempts = []
     if has_pymupdf():
-        engine = "pymupdf"
-        blocks, text_all = extract_pymupdf(path, pages)
-    else:
-        page_map = _pdftotext_pages(path, pages)
-        if page_map:
-            engine = "pdftotext"
-            blocks, text_all = extract_pdftotext(path, pages, page_map=page_map)
-        else:
-            try:
-                import pdfplumber  # noqa: F401
-                engine = "pdfplumber"
-                blocks, text_all = extract_pdfplumber(path, pages)
-            except Exception:  # noqa: BLE001
-                engine = "pypdf"
-                blocks, text_all = extract_pypdf(path, pages)
-    return engine, blocks, text_all
+        attempts.append(("pymupdf", extract_pymupdf))
+    attempts.append(("pdftotext", lambda p, pg: extract_pdftotext(p, pg, page_map=_pdftotext_pages(p, pg))))
+
+    def _plumber(p, pg):
+        import pdfplumber  # noqa: F401
+        return extract_pdfplumber(p, pg)
+    attempts.append(("pdfplumber", _plumber))
+    attempts.append(("pypdf", extract_pypdf))
+    errors = []
+    for engine, extractor in attempts:
+        try:
+            blocks, text_all = extractor(path, pages)
+        except Exception as exc:  # noqa: BLE001
+            errors.append("%s: %s" % (engine, exc))
+            continue
+        if blocks and any(str(b.get("text", "")).strip() for b in blocks):
+            return engine, blocks, text_all
+        errors.append("%s: no text blocks" % engine)
+    # Nothing worked: return the last (empty) result so callers report no_text_layer.
+    if attempts:
+        engine, extractor = attempts[0]
+        try:
+            blocks, text_all = extractor(path, pages)
+            return engine, blocks, text_all
+        except Exception as exc:  # noqa: BLE001
+            errors.append("%s: %s" % (engine, exc))
+    raise RuntimeError("no PDF text backend produced text: %s" % "; ".join(errors))
 
 
 def list_images(path):

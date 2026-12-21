@@ -9,10 +9,10 @@ description: >
 Agent 负责科学判断与文字作者工作；脚本负责输入解析、确定性检查、PPTX 构建、渲染和结果封装。主流程只有两个命令：
 
 ```text
-pipeline.py prepare → Agent 编写 deck.json → pipeline.py finish
+pipeline.py prepare → pipeline.py draft → Agent 审阅并改写 deck.json → pipeline.py finish
 ```
 
-不要为了“完整”另跑一套旧命令，也不要把 scaffold 占位符直接构建成成品。
+不要为了“完整”另跑一套旧命令，也不要把 scaffold 占位符直接构建成成品。`draft` 用逐字原文填满每一页，保证存在一份能通过全部审计的底线；Agent 的工作是把它改写成更好的学术汇报，而不是从空白页开始猜。
 
 ## 1. 准备输入并尽早落盘
 
@@ -38,7 +38,23 @@ python3 "$SKILL_DIR/scripts/pipeline.py" prepare \
 
 成功后先读 `AUTHORING.md`、`manifest.json` 和 `evidence_candidates.json`，再按需要回到 `blocks.json`/`paper.txt` 阅读完整上下文。已有 `deck.json` 默认保留；只有明确要丢弃本次作者工作并重建 scaffold 时才用 `--force`。
 
-## 2. 作者只修改 deck.json
+紧接着生成有据草稿：
+
+```bash
+python3 "$SKILL_DIR/scripts/pipeline.py" draft --workdir /app/work
+```
+
+`draft` 按页序角色挑选论文文本块：标题与要点均为逐字原文，`source.quote` 与定位符可逐字核验，讲稿按角色给出无数字的讲解提示，并自动挂接同页且已精确裁剪的论文图（`needs_review=false` 的资产）。它只覆盖仍含占位符的 `deck.json`；已有作者内容时写到 `draft.json` 供参考。草稿带有 `meta.draft`，`finish` 会对未审阅草稿给出非阻塞提醒。
+
+## 2. 以作者身份改写 deck.json
+
+草稿是底线而非成品。按下面的规则逐页改写，然后删除 `meta.draft`：
+
+1. 把逐字标题压缩成一句简洁、可独立判断的主张；保留数值、单位和条件的原文写法，不引入证据中没有的数字。
+2. 要点只留支撑该主张的最少内容；过长的原文句子拆成短语，数字仍须能在引语中找到。
+3. 讲稿补充过渡、强调、适用条件和可能的追问；讲稿中的数字同样需要文本证据、`source.transcription` 或 `derivation`。
+4. 结果页挂接论文图或表格：从 `assets/assets.json` 选择候选，核对图注、定位符、页码、裁剪框与论文一致后再把 `needs_review` 设为 `false`；能查看图片时还应目检裁剪。无法确认的资产不要使用。
+5. 证据薄弱或结论有条件时写 `uncertainty`；论文未报告的信息写 `not_reported`。
 
 字段以 `templates/deck_spec.schema.json` 为准。科学内容必须来自当前材料，不能复用示例数值或根据领域常识补齐。
 
@@ -71,7 +87,7 @@ python3 "$SKILL_DIR/scripts/pipeline.py" prepare \
 ### 2.3 图表与资产
 
 - `assets/assets.json` 中只是候选。选用时把对象复制到 `image` 或 `images`，保留 `asset_id/locator/caption/crop_box`。
-- 实际核对裁剪、图注、坐标轴、单位和色标后，才把 `needs_review` 改为 `false`。不能确认时替换资产或保留诚实限制，不得直接清除标记。
+- 核对裁剪框、图注、坐标轴文字、单位和色标与论文一致后，才把 `needs_review` 改为 `false`；运行环境能查看图片时必须目检裁剪。不能确认时替换资产或保留诚实限制，不得为了通过检查直接清除标记。
 - 多图使用 `images`；表格数据确有多条文字证据时使用原生 `table.headers/rows`。图片型表格不得凭空转录成数据表。
 - 只选本页必要图表，不整册渲染，不重画论文数据。布局由 `layout.py` 按实际图片纵横比、表格行数和文字密度选择：宽图优先上下排，高图优先左右排，多图网格和原生表格均保持页面边界。
 
@@ -127,13 +143,13 @@ python3 "$SKILL_DIR/scripts/pipeline.py" finish \
 
 硬约束为 64 次模型请求、900 秒、单次回答不超过 16384 tokens。
 
-- 准备与索引控制在开始阶段；作者工作重点阅读候选证据及必要上下文，不整篇反复装入上下文。
-- 约 70% 时间前完成第一次完整 `finish`，先保证可编辑文件和诚实结果落盘。
+- 准备、索引与草稿由脚本一次完成，不消耗模型请求；作者工作重点阅读候选证据及必要上下文，不整篇反复装入上下文。
+- 先快速通读草稿并完成第一轮改写，约 70% 时间前完成第一次 `finish`，保证可编辑文件和诚实结果落盘。
 - 后续只修报告中的具体页和具体字段；重复运行必须解决未知或失败项，否则记录限制并交付。
 
 ## 6. 最终自查
 
-- [ ] 主线与论文贡献一致，每页一个结论，听众、语言、页数和时长满足案例。
+- [ ] 草稿已逐页改写并删除 `meta.draft`；主线与论文贡献一致，每页一个结论，听众、语言、页数和时长满足案例。
 - [ ] 数值、单位、方法名、图表编号与证据一致；文本、视觉转录和派生计算没有混用。
 - [ ] 内容页有非复读讲稿、真实定位符和逐字引语；关键论断与图表资产均进入证据映射。
 - [ ] 模板示例页已移除；起始 deck 的 `op/target` 与最终页数一致。

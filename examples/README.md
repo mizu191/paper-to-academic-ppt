@@ -30,9 +30,13 @@ python3 "$SKILL_DIR/scripts/pipeline.py" prepare \
 
 随后阅读 `/app/work/AUTHORING.md`、`manifest.json`、`evidence_candidates.json`，并用 `blocks.json`/`paper.txt` 核对完整上下文。
 
-## 2. 作者接口
+## 2. 生成有据草稿并以作者身份改写
 
-实际任务只需修改 `/app/work/deck.json`。下面是独立的合成结构示例：
+```bash
+python3 "$SKILL_DIR/scripts/pipeline.py" draft --workdir /app/work
+```
+
+草稿为每页填入逐字原文、可核验引语和角色讲稿，并标记 `meta.draft`。下面的独立合成结构示例说明改写后的目标形态；实际数值必须来自当前论文：
 
 ```json
 {
@@ -58,7 +62,7 @@ python3 "$SKILL_DIR/scripts/pipeline.py" prepare \
 }
 ```
 
-实际 scaffold 还包含听众、时长分配和模板/起始 deck 字段。起始 deck 的 `op/target/after` 必须保留。若使用 `assets/assets.json` 的候选图片，复制其来源字段，并在实际核对裁剪与图注后才设置 `needs_review=false`。
+实际 scaffold 还包含听众、时长分配和模板/起始 deck 字段。起始 deck 的 `op/target/after` 必须保留。改写完成后删除 `meta.draft`。若使用 `assets/assets.json` 的候选图片，复制其来源字段，并在实际核对裁剪与图注后才设置 `needs_review=false`。
 
 ## 3. 审计、构建、渲染与结果
 

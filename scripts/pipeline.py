@@ -336,8 +336,18 @@ def constraint_observations(case, text):
                 observations["duration_min"].append({"value": parsed, "source": ".".join(trail)})
 
     # Text limits are masked before exact-count extraction: "up to 10 pages"
-    # must never become an exact ten-slide requirement.
+    # must never become an exact ten-slide requirement.  A range such as
+    # "10-12 pages" is an upper bound, and a time range keeps its lower bound.
     masked = text
+    range_patterns = [
+        r"(?i)\b(\d+)\s*(?:-|–|—|~|to)\s*(\d+)\s*(?:slides?|pages?)\b",
+        r"(?<![0-9])(\d+)\s*(?:-|–|—|~|至)\s*(\d+)\s*页",
+    ]
+    for pattern in range_patterns:
+        for match in list(re.finditer(pattern, masked)):
+            observations["max_pages"].append({"value": int(match.group(2)), "source": "task_text",
+                                              "note": "range upper bound; lower=%s" % match.group(1)})
+        masked = re.sub(pattern, lambda m: " " * len(m.group(0)), masked)
     max_patterns = [
         r"(?i)\b(?:at most|no more than|up to|maximum(?: of)?|max(?:imum)?)\s*:?[ \t]*(\d+)\s*(?:slides?|pages?)?",
         r"(?i)\b(\d+)\s*(?:slides?|pages?)\s*(?:maximum|max|or fewer)",
@@ -357,8 +367,11 @@ def constraint_observations(case, text):
     for pattern in exact_patterns:
         for match in re.finditer(pattern, masked):
             observations["slide_count"].append({"value": int(match.group(1)), "source": "task_text"})
+    duration_text = re.sub(
+        r"(?i)(\d+(?:\.\d+)?)\s*(?:-|–|—|~|to|至)\s*(\d+(?:\.\d+)?)\s*(minutes?|mins?|分钟)",
+        lambda m: m.group(1) + " " + m.group(3), text)
     for pattern in [r"(?i)\b(\d+(?:\.\d+)?)\s*(?:minutes?|mins?)\b", r"(\d+(?:\.\d+)?)\s*分钟"]:
-        for match in re.finditer(pattern, text):
+        for match in re.finditer(pattern, duration_text):
             observations["duration_min"].append({"value": float(match.group(1)), "source": "task_text"})
     audience_match = re.search(r"(?im)\b(?:target )?audience\s*[:=]\s*([^\n.;]+)|听众\s*[:：]\s*([^\n。；]+)", text)
     if audience_match:
@@ -789,6 +802,8 @@ def authoring_text(case_id, deck_path, constraints, unresolved, preserved, start
         "Deck: `%s`" % deck_path, "", "- " + count_line,
         "- duration_min=%s; audience=%s; language=%s" %
         (constraints.get("duration_min"), constraints.get("audience"), constraints.get("language")),
+        "- Run `pipeline.py draft --workdir <workdir>` first: it fills every slide with verbatim source text, verified quotes and role-appropriate notes, and attaches precise figure crops where available.",
+        "- Then rewrite the draft as the author: concise claim titles, the minimum supporting bullets, richer notes, and `uncertainty` where evidence is weak. Remove `meta.draft` once reviewed.",
         "- Read `evidence_candidates.json` first, then consult `blocks.json`/`paper.txt` for full context.",
         "- Replace every `[待撰写:...]`; write one grounded claim per slide and no invented facts or numbers.",
         "- Every non-title content slide needs nonempty `notes` and `source.locator`; add an exact `source.quote` and page whenever quoted.",
@@ -969,7 +984,7 @@ def cmd_prepare(args):
         "assets_status": assets_status, "start_deck_original_pages": start_count,
         "deck": {"path": paths["deck"], "status": deck_status, "sha256": deck_hash,
                  "preserved": preserved, "force": bool(args.force)},
-        "next_action": "agent authors deck.json from evidence, then runs finish",
+        "next_action": "agent runs pipeline.py draft, reviews/rewrites deck.json, then runs finish",
     }
     manifest_path = os.path.join(args.workdir, "manifest.json")
     paths["manifest"] = manifest_path
@@ -980,12 +995,239 @@ def cmd_prepare(args):
     manifest["generated_files"] = existing_files(generated)
     write_json(manifest_path, manifest)
     update_prepare_result(args.case, args.outdir, args.workdir, manifest["warnings"])
-    emit({"ok": True, "status": "awaiting_authoring", "next_action": "author_deck_json",
+    emit({"ok": True, "status": "awaiting_authoring", "next_action": "run_pipeline_draft_then_review",
           "case_id": str(case_id), "deck_status": deck_status,
           "slide_count": constraints.get("scaffold_slide_count"),
           "slide_count_kind": constraints.get("slide_count_kind"),
           "warnings": len(manifest["warnings"]), "unresolved": len(unresolved),
           "manifest": manifest_path, "generated_files": manifest["generated_files"]})
+    return 0
+
+
+SENTENCE_SPLIT = re.compile(r"(?<=[.!?。！？;；])\s+")
+ROLE_CUES = {
+    "overview": ("orientation", "problem/gap"), "problem": ("problem/gap",),
+    "method": ("methods",), "results": ("results",),
+    "discussion": ("results", "limitations"), "limitations": ("limitations",),
+    "conclusion": ("orientation",),
+}
+NOTES_TEMPLATES = {
+    "zh": {
+        "overview": "先用一句话说明论文要解决的问题，再指出本页主张在整体论证中的位置，然后过渡到研究缺口。",
+        "problem": "解释现有方法为何不足以解决该问题，强调缺口带来的具体后果，再引出论文的做法。",
+        "method": "按输入、处理和输出讲清方法流程，说明关键设计选择的目的，不展开与主张无关的细节。",
+        "results": "先说明实验条件，再解释支撑本页主张的证据；提醒听众该结论只在论文报告的设置内成立。",
+        "discussion": "说明本页证据与前文结果的关系，区分已经得到支持的结论和仍需谨慎的解释。",
+        "limitations": "明确指出结论的适用边界和尚未验证的情形，并说明这对听众意味着什么。",
+        "conclusion": "回到研究问题，总结得到证据支持的结论，最后给出后续可以开展的方向。",
+    },
+    "en": {
+        "overview": "State the research problem in one sentence, show where this claim sits in the argument, and lead into the gap.",
+        "problem": "Explain why existing approaches fall short, stress the concrete consequence of the gap, and set up the paper's approach.",
+        "method": "Walk through inputs, processing and outputs, justify the key design choices, and skip details unrelated to the claim.",
+        "results": "Give the experimental condition first, then the evidence behind the claim; remind the audience it holds only within the reported setup.",
+        "discussion": "Relate this evidence to earlier results and separate supported conclusions from interpretations that remain tentative.",
+        "limitations": "Name the boundary of validity and the untested cases, and explain what that means for the audience.",
+        "conclusion": "Return to the research question, summarise the supported conclusions, and close with directions for follow-up work.",
+    },
+}
+
+
+def clean_space(value):
+    text = re.sub(r"\s+", " ", str(value or "")).strip()
+    return re.sub(r"(\d),\s+(\d{3})", r"\1,\2", text)
+
+
+CAPTION_LABEL = re.compile(r"^(?:fig(?:ure)?\.?|table|图|表)\s*[A-Za-z]?\d+[A-Za-z]?(?:[.-]\d+[A-Za-z]?)*[.:：]?$", re.I)
+
+
+def split_sentences(value):
+    fragments = [clean_space(x) for x in SENTENCE_SPLIT.split(str(value or "")) if clean_space(x)]
+    merged = []
+    for fragment in fragments:
+        # "Figure 1." is a caption label, not a sentence; line wraps can also
+        # leave short fragments without terminal punctuation.  Re-attach both.
+        if merged and (CAPTION_LABEL.match(merged[-1]) or
+                       (len(merged[-1]) < 25 and not merged[-1].endswith((".", "。", "?", "？", "!", "！")))):
+            merged[-1] = merged[-1] + " " + fragment
+        else:
+            merged.append(fragment)
+    return merged
+
+
+def trim_text(value, limit):
+    text = clean_space(value)
+    if len(text) <= limit:
+        return text
+    cut = text[:limit]
+    boundary = max(cut.rfind(x) for x in (", ", "; ", "，", "；", " "))
+    return (cut[:boundary] if boundary > limit * 0.5 else cut).rstrip(" ,;，；") + " …"
+
+
+def draft_language(constraints, blocks):
+    declared = constraints.get("language")
+    if declared in {"zh", "en"}:
+        return declared
+    sample = " ".join(str(b.get("text", "")) for b in blocks[:80] if isinstance(b, dict))
+    cjk = len(re.findall(r"[\u4e00-\u9fff]", sample))
+    latin = len(re.findall(r"[A-Za-z]", sample))
+    return "zh" if cjk > latin * 0.2 else "en"
+
+
+def paper_title(blocks):
+    for block in sorted((b for b in blocks if isinstance(b, dict) and b.get("page") == 1 and b.get("text")),
+                        key=lambda b: (b.get("block") if b.get("block") is not None else 0)):
+        first = clean_space(str(block["text"]).split("\n")[0])
+        if len(first) >= 15:
+            return trim_text(first, 120)
+    return None
+
+
+def choose_block(role, candidates, blocks, used, rank_max):
+    preferred = ROLE_CUES.get(role, ())
+
+    def score(item):
+        cues = set(item.get("cues", []))
+        text = str(item.get("text", ""))
+        value = 0.0
+        if preferred and preferred[0] in cues:
+            value += 6
+        if cues & set(preferred):
+            value += 3
+        if re.search(r"(?i)\bconclusion\b|结论", text):
+            value += 4 if role == "conclusion" else -3
+        if CAPTION_RE.match(text):
+            # A bare caption supports a figure, it is not a page claim.
+            value -= 6
+        elif re.search(r"(?i)^\s*(?:results?|findings|experiments?)\b\s*[:：-]", text) and role in {"results", "discussion"}:
+            value += 4
+        elif CAPTION_RE.search(text):
+            value += 1
+        if re.search(r"\d", text):
+            value += 2 if role in {"results", "method", "discussion"} else 0
+        if item.get("page") == 1 and role not in {"overview", "problem"}:
+            value -= 2
+        value += 1.0 - (item.get("rank", rank_max) / max(1, rank_max)) * 0.5
+        return value
+
+    pool = [c for c in candidates if c.get("locator") not in used and len(clean_space(c.get("text"))) >= 40]
+    if not pool:
+        pool = [b for b in blocks if isinstance(b, dict) and b.get("locator") and b.get("page")
+                and b["locator"] not in used and len(clean_space(b.get("text"))) >= 40
+                and not CAPTION_RE.search(str(b.get("text")))]
+    if not pool:
+        pool = [b for b in blocks if isinstance(b, dict) and b.get("locator") and b.get("page")
+                and b["locator"] not in used and 15 <= len(clean_space(b.get("text"))) < 40
+                and not CAPTION_RE.search(str(b.get("text")))]
+    if not pool:
+        return None
+    return max(pool, key=score)
+
+
+def attach_assets(slide, text, assets, attached, page=None):
+    used, refs = set(), re.findall(r"(?i)(?:fig(?:ure)?s?\.?|图)\s*([A-Za-z]?\d+)", text)
+    tables = re.findall(r"(?i)(?:tables?\.?|表)\s*([A-Za-z]?\d+)", text)
+    same_page_ok = slide.get("role") in {"results", "method", "discussion"} and page is not None
+    for asset in assets:
+        if len(used) >= 2:
+            break
+        if asset.get("needs_review") or not asset.get("path") or not os.path.isfile(asset["path"]):
+            continue
+        label = asset.get("label") or ""
+        wanted = label in refs if asset.get("kind") == "figure" else label in tables
+        # Result/method text usually sits on the page of the figure it discusses;
+        # a precisely cropped figure from that page is safe supporting evidence.
+        if not wanted and same_page_ok and asset.get("kind") == "figure" and asset.get("page") == page and len(used) == 0:
+            wanted = True
+        if not wanted and asset.get("locator") != (slide.get("source") or {}).get("locator"):
+            continue
+        if asset["path"] in attached:
+            continue
+        slide.setdefault("images", []).append({
+            "path": asset["path"], "asset_id": asset.get("id"), "caption": asset.get("caption"),
+            "kind": "data", "locator": asset.get("locator"), "source_page": asset.get("page"),
+            "crop_box": asset.get("crop_box"), "needs_review": False})
+        used.add(asset["path"])
+        attached.add(asset["path"])
+
+
+def build_draft(deck, blocks, candidates, constraints, assets):
+    language = draft_language(constraints, blocks)
+    used, attached, report = set(), set(), []
+    rank_max = max([c.get("rank", 1) for c in candidates] or [1])
+    title = paper_title(blocks) or ("论文汇报" if language == "zh" else "Paper briefing")
+    audience = constraints.get("audience")
+    for slide in deck.get("slides", []):
+        if slide.get("op") == "delete":
+            continue
+        role = slide.get("role", "overview")
+        if slide.get("kind") == "title":
+            slide.update({"title": title, "subtitle": str(audience) if audience else "",
+                          "bullets": [], "notes": "", "source": {}})
+            continue
+        block = choose_block(role, candidates, blocks, used, rank_max)
+        if block is None:
+            slide["notes"] = NOTES_TEMPLATES[language].get(role, NOTES_TEMPLATES[language]["overview"])
+            report.append({"id": slide.get("id"), "role": role, "status": "no_block_available"})
+            continue
+        used.add(block["locator"])
+        sentences = split_sentences(block.get("text"))
+        headline = trim_text(sentences[0], 140) if sentences else trim_text(block.get("text"), 140)
+        # "Results:" names a section; the claim starts after it.
+        stripped = re.sub(r"^(?:abstract|introduction|background|methods?|results?|findings|experiments?|"
+                          r"discussion|limitations?|conclusions?|related work|摘要|引言|方法|结果|实验|讨论|局限|结论)\b\s*[:：\-–—]\s*",
+                          "", headline, flags=re.I)
+        headline = stripped or headline
+        body = [trim_text(x, 300) for x in sentences[1:3]]
+        slide["title"] = headline
+        slide["bullets"] = body
+        slide["notes"] = NOTES_TEMPLATES[language].get(role, NOTES_TEMPLATES[language]["overview"])
+        slide["source"] = {"locator": block["locator"], "page": block.get("page"),
+                           "quote": " ".join(sentences[:3]) if sentences else clean_space(block.get("text"))}
+        attach_assets(slide, " ".join([headline] + body + [slide["source"]["quote"]]), assets, attached, block.get("page"))
+        report.append({"id": slide.get("id"), "role": role, "locator": block["locator"],
+                       "page": block.get("page"), "images": len(slide.get("images", []))})
+    deck.setdefault("meta", {})["draft"] = {
+        "generated_by": "pipeline.py draft", "language": language, "review_required": True,
+        "note": "Every title/bullet is verbatim source text; rewrite as concise claims and enrich notes before delivery.",
+    }
+    return deck, report
+
+
+def cmd_draft(args):
+    args.workdir = absolute(args.workdir)
+    manifest_path = os.path.join(args.workdir, "manifest.json")
+    deck_path = os.path.join(args.workdir, "deck.json")
+    try:
+        manifest = load_json(manifest_path)
+        deck = load_json(deck_path)
+        paths = manifest["paths"]
+        blocks_data = load_json(paths["blocks"])
+        blocks = blocks_data.get("blocks", blocks_data) if isinstance(blocks_data, dict) else blocks_data
+        candidates = load_json(paths["evidence_candidates"]).get("candidates", [])
+    except (OSError, ValueError, KeyError, TypeError, json.JSONDecodeError) as exc:
+        emit({"ok": False, "status": "input_error", "next_action": "run prepare first",
+              "error": "draft needs readable prepare outputs: %s" % exc})
+        return 1
+    assets = []
+    assets_path = paths.get("assets_manifest")
+    if assets_path and os.path.isfile(assets_path):
+        try:
+            assets = load_json(assets_path).get("items", [])
+        except (OSError, ValueError, json.JSONDecodeError):
+            assets = []
+    for asset in assets:
+        match = re.match(r"(?i)(?:fig(?:ure)?\.?|图|tables?\.?|表)\s*([A-Za-z]?\d+)", str(asset.get("caption", "")))
+        asset["label"] = match.group(1) if match else ""
+    deck, report = build_draft(deck, blocks, candidates, manifest.get("constraints", {}), assets)
+    raw_deck = read_text(deck_path)
+    placeholders = "待撰写" in raw_deck
+    target = deck_path if (placeholders or args.force) else os.path.join(args.workdir, "draft.json")
+    write_json(target, deck)
+    emit({"ok": True, "status": "drafted" if target == deck_path else "draft_written_beside_authored_deck",
+          "next_action": "review the draft as the agent author, then run finish",
+          "deck": target, "slides": report, "assets_attached": sum(x.get("images", 0) for x in report),
+          "review_required": True})
     return 0
 
 
@@ -1039,7 +1281,7 @@ def problem_slide(problem, deck_data):
 def repair_action(problem):
     lowered = problem.lower()
     if "authoring_placeholder" in lowered or "待撰写" in problem or "empty_title" in lowered:
-        return "Replace the placeholder with case-grounded authoring; retain the role and add required notes/source evidence."
+        return "Run pipeline.py draft to fill every slide with verbatim evidence, or replace the placeholder with case-grounded authoring; retain the role and add required notes/source evidence."
     if "unsupported_number" in lowered:
         return "Remove the unsupported number or link it to an exact source block/quote; use a valid derivation only when every constant is evidenced."
     if "unsupported_derivation" in lowered:
@@ -1191,6 +1433,10 @@ def cmd_finish(args):
     audit_report, quality_report = merged_quality(deck_data, paper, blocks, constraints)
     quality_report["problems"] = pre_errors + quality_report["problems"]
     quality_report["ok"] = not quality_report["problems"]
+    if isinstance(deck_data, dict) and isinstance(deck_data.get("meta"), dict) and deck_data["meta"].get("draft"):
+        quality_report["warnings"].append(
+            "deck is still an unreviewed automatic draft (meta.draft present); review it as the author and remove meta.draft")
+        quality_report["draft_unreviewed"] = True
     write_json(audit_path, audit_report)
     write_json(quality_path, quality_report)
     generated.extend([audit_path, quality_path])
@@ -1384,6 +1630,13 @@ def build_parser():
     prepare.add_argument("--force", action="store_true", help="replace an existing deck.json with placeholders")
     prepare.set_defaults(function=cmd_prepare)
 
+    draft = sub.add_parser("draft", help="write an evidence-grounded first-pass deck from extracted text")
+    draft.add_argument("--case", default="/input/case.json", help="accepted for a uniform command interface")
+    draft.add_argument("--workdir", default="/app/work")
+    draft.add_argument("--outdir", default="/app/output", help="accepted for a uniform command interface")
+    draft.add_argument("--force", action="store_true", help="overwrite deck.json even when it is already authored")
+    draft.set_defaults(function=cmd_draft)
+
     finish = sub.add_parser("finish", help="audit, build, verify, render, and finalize an authored deck")
     finish.add_argument("--case", default="/input/case.json")
     finish.add_argument("--workdir", default="/app/work")
@@ -1409,8 +1662,10 @@ def main(argv=None):
             if args.command == "finish":
                 result = record_partial_finish(case, outdir, workdir, None, args.command,
                                                [("finish", {"problems": [message]})])
-            else:
+            elif args.command == "prepare":
                 result = update_prepare_result(case, outdir, workdir, [], message)
+            else:
+                result = None
             emit({"ok": False, "status": "input_error" if args.command == "prepare" else "partial",
                   "next_action": "fix the reported pipeline error", "error": message,
                   "result": result, "generated_files": existing_files([error_path, result])})

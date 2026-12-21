@@ -344,7 +344,30 @@ def _plan_crop(
                                       and _width(rect) * _height(rect) >= 64)
         ]
         if not substantial:
-            return page, True, "no nearby substantial graphic above the figure caption; rendered the full page"
+            # Some layouts put the figure caption above the graphic (table
+            # convention).  Crop that candidate precisely but flag it, since the
+            # association is less certain than the caption-below convention.
+            substantial_below = [
+                rect for rect in below
+                if rect in raster_set or (_width(rect) >= 8 and _height(rect) >= 6
+                                          and _width(rect) * _height(rect) >= 64)
+            ]
+            if not substantial_below:
+                return page, True, "no nearby substantial graphic above the figure caption; rendered the full page"
+            seed = min(
+                substantial_below,
+                key=lambda rect: (max(0.0, rect[1] - caption[3]), _horizontal_gap(rect, caption),
+                                  -(_width(rect) * _height(rect))),
+            )
+            group = _related_group(below, seed)
+            graphic = _union(group)
+            labels = _nearby_text(caption, graphic, texts, kind, "below")
+            crop = _union([caption, graphic] + labels)
+            margin = 6.0
+            crop = _intersect_page((crop[0] - margin, crop[1] - margin, crop[2] + margin, crop[3] + margin), page)
+            if crop is None or _width(crop) * _height(crop) > page_area * 0.90:
+                return page, True, "caption-above candidate was unusable; rendered the full page"
+            return crop, True, "figure caption found above the graphic; crop needs review"
         seed = min(
             substantial,
             key=lambda rect: (

@@ -14,12 +14,13 @@
 python3 /skills/weekly-skill/scripts/pipeline.py prepare \
   --case /input/case.json --input-dir /input \
   --workdir /app/work --outdir /app/output
-# Agent 根据实际证据编写 /app/work/deck.json
+python3 /skills/weekly-skill/scripts/pipeline.py draft --workdir /app/work
+# Agent 以作者身份审阅并改写 /app/work/deck.json
 python3 /skills/weekly-skill/scripts/pipeline.py finish \
   --case /input/case.json --workdir /app/work --outdir /app/output --diagnostic
 ```
 
-`prepare` 完成输入盘点、约束解析、PDF 定位符索引、证据候选排序、模板/起始 deck 检查、选择性图表候选提取和精确页数 scaffold，并立即写入诚实 `partial`。Agent 的科学作者工作集中在 `deck.json`，不必维护多条构建命令。
+`prepare` 完成输入盘点、约束解析（含“10–12 页”这类区间约束）、PDF 定位符索引（首选引擎为空时自动回退其他引擎）、证据候选排序、模板/起始 deck 检查、选择性图表候选提取和精确页数 scaffold，并立即写入诚实 `partial`。`draft` 随后用逐字原文生成一份每一页都能通过证据审计的草稿，并挂接已精确裁剪的论文图；Agent 的科学作者工作集中在把这份底线改写成更好的汇报，而不是从空白页开始。
 
 `finish` 依次完成：
 
@@ -37,5 +38,7 @@ python3 /skills/weekly-skill/scripts/pipeline.py finish \
 可复核性不依赖文字自述。每次运行均生成机器可读报告：`audit.json` 给出具体页和字段的错误；`evidence.json` 给出引语定位命中；`build.json` 记录引擎、页数、布局、图片、表格和备注；`render.json` 记录当前输入哈希、PPTX/PDF/PNG 页数、字体和渲染器版本；`contract.json` 检查结果字段和实际文件路径。失败产生 `repair_plan.json`，修复后可在原工作目录重跑。
 
 本地合成验证覆盖新建、带示例页的真实模板、起始 deck 编辑/插入、POTX 规范化、精确页数与时长、宽图/高图/多图/原生表格、文本与视觉数值、派生计算、错误定位符、未审查图片、缺图、无 Office、陈旧结果清除和重复运行。最终连续三轮独立验证均通过，每轮包含 8 组测试，并以 `PPT_REQUIRE_OFFICE=1` 强制真实 Office 成功，不能用 partial 替代通过。真实 `python-pptx` 路径及 PyMuPDF/pdftoppm 资产路径均独立执行；本机 Windows PowerPoint 16.0 COM 已成功用于当前 PPTX 的 PDF/PNG 导出与页数核验，复杂图表页和模板页另经视觉抽检。无渲染器的负例通过隔离 PATH 单独验证，不把本机 PowerPoint 可用性推广到官方环境。
+
+与通用 PPT 生成工具相比，边界在于三点：页面内容与论文定位符绑定并由脚本逐字核验，而不是只生成看起来合理的文字；数值只有在文本证据、图内转录或安全算式支持时才允许出现；模板/起始 deck 的编辑结果、最终页序、证据页码和真实渲染由同一份 `deck.json` 推出并重开核对。`draft` 进一步把“模型写得差”的风险与“证据不实”的风险分开：前者由作者改写提升，后者由机器审计兜底。
 
 本作品不在本地构造组织方白板，也不宣称未测得的正式分数或相对增益。只有存在同案例、同模板、同软件版本的可比基线时才运行 `gain_report.py`；否则仅报告上述绝对实测指标。提交包不含正式案例答案、二进制成品、缓存或凭证。
