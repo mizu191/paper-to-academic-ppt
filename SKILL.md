@@ -6,7 +6,7 @@ description: >
 
 # 论文转学术 PPT
 
-Agent 负责科学判断与文字作者工作；脚本负责输入解析、确定性检查、PPTX 构建、渲染和结果封装。主流程只有两个命令：
+Agent 负责科学判断与文字作者工作；脚本负责输入解析、确定性检查、PPTX 构建、渲染和结果封装。主流程只有三个命令：
 
 ```text
 pipeline.py prepare → pipeline.py draft → Agent 审阅并改写 deck.json → pipeline.py finish
